@@ -19,6 +19,13 @@ class CameraTests(unittest.TestCase):
             with self.assertLogs(level="WARNING") as logs:
                 camera_manager.capture_loop()
 
+        self.assertEqual((config.CAMERA_WIDTH, config.CAMERA_HEIGHT), (1280, 720))
+        calls = [call.args for call in camera.set.call_args_list]
+        fourcc = (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self.assertLess(calls.index(fourcc),
+                        calls.index((cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)))
+        camera.set.assert_any_call(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.assertGreater(global_data.frame_sequence, 0)
         camera.set.assert_any_call(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
         camera.set.assert_any_call(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
         self.assertTrue(any("did not provide" in line for line in logs.output))

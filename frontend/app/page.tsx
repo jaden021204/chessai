@@ -159,7 +159,7 @@ export default function IndexPage() {
           })
         }
       } finally {
-        if (active) timer = setTimeout(refresh, 1000)
+        if (active) timer = setTimeout(refresh, 100)
       }
     }
     refresh()

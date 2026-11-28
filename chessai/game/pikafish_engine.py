@@ -31,8 +31,10 @@ class PikafishEngine(EngineBase):
         self._lock = threading.Lock()
 
     def start(self) -> None:
-        if self.is_healthy():
+        # One persistent process; only (re)spawn when missing or dead.
+        if self._process is not None and self._process.poll() is None:
             return
+        self.stop()
         if not self.engine_path:
             raise EngineError("Set ENGINE_PATH to your Pikafish executable.")
         self._lines = queue.Queue()
@@ -116,10 +118,37 @@ class PikafishEngine(EngineBase):
             except (OSError, subprocess.TimeoutExpired):
                 process.kill()
                 process.wait()
-        if process.stdin:
-            process.stdin.close()
-        if process.stdout:
-            process.stdout.close()
+        for stream in (process.stdin, process.stdout):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self.stop()
+
+    def new_game(self) -> None:
+        """Clear the engine's per-game state (call when a new game starts)."""
+        with self._lock:
+            try:
+                self.start()
+                self._drain()
+                self._write("ucinewgame")
+                self._write("isready")
+                self._wait_for("readyok", self.startup_timeout)
+            except Exception:
+                self.stop()
+                raise
+
+    def _drain(self) -> None:
+        """Discard output left over from an earlier command."""
+        while True:
+            try:
+                self._lines.get_nowait()
+            except queue.Empty:
+                return
 
     @staticmethod
     def board_array_to_fen(board_array, next_player: str) -> str:
@@ -212,6 +241,7 @@ class PikafishEngine(EngineBase):
         with self._lock:
             try:
                 self.start()
+                self._drain()
                 self._write(f"position fen {fen}")
                 self._write("isready")
                 self._wait_for("readyok", self.startup_timeout)
@@ -227,8 +257,10 @@ class PikafishEngine(EngineBase):
                 if not re.fullmatch(r"[a-i][0-9][a-i][0-9]", move) or move[:2] == move[2:]:
                     raise EngineError(f"Pikafish returned an invalid move: {move}")
                 return move
-            finally:
+            except BaseException:
+                # A failed command may leave the process mid-search; restart next time.
                 self.stop()
+                raise
 
     def get_move(self, game_state, *, depth: int = 4) -> Optional[str]:
         return self.get_best_move(game_state.board, game_state.next_player, depth=depth)
@@ -239,6 +271,7 @@ class PikafishEngine(EngineBase):
         with self._lock:
             try:
                 self.start()
+                self._drain()
                 self._write(f"position fen {fen}")
                 self._write("isready")
                 self._wait_for("readyok", self.startup_timeout)
@@ -270,8 +303,10 @@ class PikafishEngine(EngineBase):
                         if count != len(moves):
                             raise EngineError("Pikafish returned an incomplete legal move list.")
                         return moves
-            finally:
+            except BaseException:
+                # A failed command may leave the process mid-search; restart next time.
                 self.stop()
+                raise
 
     def is_healthy(self) -> bool:
         return self._process is not None and self._process.poll() is None

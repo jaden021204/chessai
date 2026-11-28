@@ -31,6 +31,7 @@ class PikafishTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"FAKE_ENGINE_LOG": self.log})
         self.env.start()
         self.addCleanup(self.env.stop)
+        self.addCleanup(self.engine.shutdown)
 
     def commands(self):
         with open(self.log, encoding="utf-8") as log:
@@ -45,13 +46,40 @@ class PikafishTests(unittest.TestCase):
         self.assertEqual(commands.count("position fen " + FEN + " w"), 4)
         for depth in (2, 4, 6, 8):
             self.assertIn(f"go depth {depth}", commands)
-        self.assertFalse(self.engine.is_healthy())
+        self.assertEqual(commands.count("uci"), 1)
+        self.assertTrue(self.engine.is_healthy())
 
     def test_engine_error_is_reported_and_next_attempt_restarts(self):
         with patch.dict(os.environ, {"FAKE_ENGINE_ERROR": "1"}):
             with self.assertRaisesRegex(EngineError, "CRITICAL ERROR"):
                 self.engine.get_best_move(START_BOARD, "r")
+        self.assertFalse(self.engine.is_healthy())
         self.assertEqual(self.engine.get_best_move(START_BOARD, "r"), "b2e2")
+        self.assertTrue(self.engine.is_healthy())
+
+    def test_process_is_reused_and_respawned_only_when_dead(self):
+        self.engine.get_best_move(START_BOARD, "r")
+        first = self.engine._process
+        self.engine.legal_moves(START_BOARD, "r")
+        self.assertIs(self.engine._process, first)
+        self.assertEqual(self.commands().count("uci"), 1)
+        first.kill()
+        first.wait()
+        self.assertEqual(self.engine.get_best_move(START_BOARD, "r"), "b2e2")
+        self.assertIsNot(self.engine._process, first)
+        self.assertEqual(self.commands().count("uci"), 2)
+
+    def test_new_game_sends_ucinewgame_then_isready(self):
+        self.engine.new_game()
+        commands = self.commands()
+        index = commands.index("ucinewgame")
+        self.assertEqual(commands[index + 1], "isready")
+
+    def test_shutdown_terminates_process(self):
+        self.engine.get_best_move(START_BOARD, "r")
+        process = self.engine._process
+        self.engine.shutdown()
+        self.assertIsNotNone(process.poll())
         self.assertFalse(self.engine.is_healthy())
 
     def test_search_timeout_terminates_process(self):
@@ -99,11 +127,12 @@ class PikafishTests(unittest.TestCase):
         self.assertEqual(self.engine.legal_moves(START_BOARD, "r"), {"a3a4", "b2e2"})
         self.assertIn("position fen " + FEN + " w", self.commands())
         self.assertIn("go perft 1", self.commands())
-        self.assertFalse(self.engine.is_healthy())
+        self.assertTrue(self.engine.is_healthy())
 
     def test_empty_and_incomplete_perft_results(self):
         with patch.dict(os.environ, {"FAKE_PERFT_EMPTY": "1"}):
             self.assertEqual(self.engine.legal_moves(START_BOARD, "b"), set())
+        self.engine.stop()
         with patch.dict(os.environ, {"FAKE_PERFT_BAD": "1"}):
             with self.assertRaisesRegex(EngineError, "incomplete"):
                 self.engine.legal_moves(START_BOARD, "b")

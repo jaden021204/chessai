@@ -1,4 +1,5 @@
 import io
+import time
 
 from fastapi import APIRouter, HTTPException, Response
 from starlette.responses import StreamingResponse
@@ -33,6 +34,8 @@ async def original_frame():
 
 
 def jpeg_snapshot(frame_name):
+    if frame_name.startswith("debug_"):
+        global_data.last_debug_request = time.monotonic()
     with global_data.frame_lock:
         frame = getattr(global_data, frame_name)
         if frame is None:
@@ -58,6 +61,7 @@ async def debug_markers_frame():
 
 @router.get("/debug_frame", response_class=Response)
 async def debug_frame():
+    global_data.last_debug_request = time.monotonic()
     with global_data.frame_lock:
         frame = None
         if global_data.debug_frame is None:
@@ -73,12 +77,12 @@ async def debug_frame():
 @router.get("/visualization_frame", response_class=Response)
 async def visualization_frame():
     with global_data.frame_lock:
-        frame = None
-        if global_data.visualization_frame is None:
-            frame = DEFAULT_VISUALIZATION_FRAME
-        else:
+        encoded_frame = global_data.visualization_jpeg
+        if encoded_frame is None:
             frame = global_data.visualization_frame
-        encoded_frame = encode_image(frame)
+            if frame is None:
+                frame = DEFAULT_VISUALIZATION_FRAME
+            encoded_frame = encode_image(frame)
         return Response(
             content=encoded_frame,
             media_type="image/jpg",

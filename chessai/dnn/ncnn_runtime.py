@@ -26,6 +26,9 @@ class NCNNRuntime:
         """Load the NCNN model and prepare the net."""
         self.close()
         net = ncnn.Net()
+        net.opt.lightmode = True
+        # Bind OpenMP worker threads to the Pi 5 performance cores (global setting).
+        ncnn.set_cpu_powersave(2)
         net.opt.num_threads = self.num_threads
         net.opt.use_vulkan_compute = self.use_gpu
 

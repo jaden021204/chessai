@@ -83,6 +83,14 @@ memory, swap, process-tree RSS, temperature, clock and throttle flags.
 `metadata.txt` records the run settings. Records are flushed as they are
 written; an interrupted run may be incomplete.
 
+> **Performance changes:** the published board now needs the same result in
+> at least 2 of the last 3 processed frames, so recovery trials include about
+> one to two extra processed frames. Debug images (`debug_render_ms`) are
+> rendered only while a client requested them within the last 2 seconds, and
+> `board_render_ms` appears only when the board or hint changed, so those
+> columns can be blank. Pikafish now stays running between calls. Re-measure
+> on your Pi; these changes have not been benchmarked here.
+
 ## 3. Optional: repeatable detected-board recovery trials
 
 This estimates **keypress-to-detected-board API response**, not the physical

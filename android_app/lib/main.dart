@@ -158,17 +158,21 @@ class _HomeState extends State<Home> {
   int actionVersion = 0;
   String? controllerToken;
   Timer? timer;
+  Timer? imageTimer;
 
   @override
   void initState() {
     super.initState();
-    timer = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
+    timer = Timer.periodic(
+        const Duration(milliseconds: 100), (_) => refreshGame());
+    imageTimer = Timer.periodic(const Duration(seconds: 1), (_) => refreshImages());
     refresh();
   }
 
   @override
   void dispose() {
     timer?.cancel();
+    imageTimer?.cancel();
     api.close();
     super.dispose();
   }
