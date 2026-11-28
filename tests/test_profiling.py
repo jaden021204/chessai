@@ -109,11 +109,13 @@ class ProfilingTests(unittest.TestCase):
         board = [[""] * 9 for _ in range(10)]
         board[0][4], board[9][4], board[6][4] = "bk", "rk", "rp"
         profiling.profiler = None
+        self.addCleanup(engine.shutdown)
         self.assertEqual(engine.get_best_move(board, "r"), "b2e2")
         run = profiling.Profiler(self.directory, frames=1, warmup=0)
         self.addCleanup(run.close)
         profiling.profiler = run
         self.assertEqual(engine.legal_moves(board, "r"), {"a3a4", "b2e2"})
+        engine.stop()
         with patch.dict(os.environ, {"FAKE_ENGINE_ERROR": "1"}):
             with self.assertRaises(EngineError):
                 engine.get_best_move(board, "r", depth=2)

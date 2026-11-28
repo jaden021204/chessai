@@ -1,4 +1,5 @@
 import logging
+import sys
 import time
 import threading
 from itertools import count
@@ -13,7 +14,8 @@ _capture_ids = count(1)
 
 def capture_loop():
     try:
-        cap = cv2.VideoCapture(global_data.camera_id)
+        backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+        cap = cv2.VideoCapture(global_data.camera_id, backend)
     except Exception as e:
         logging.error(e)
         return
@@ -21,8 +23,11 @@ def capture_loop():
         if not cap.isOpened():
             logging.error("Could not open camera %s", global_data.camera_id)
             return
+        # MJPG must be requested before the size, or V4L2 may fall back to slow YUYV.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         global_data.camera_is_running = True
         reported_resolution = False
         while not global_data.camera_shutdown_signal:
@@ -42,8 +47,9 @@ def capture_loop():
                 if (width, height) != (config.CAMERA_WIDTH, config.CAMERA_HEIGHT):
                     logging.warning("Camera did not provide the requested resolution.")
                 reported_resolution = True
-            with global_data.frame_lock:
+            with global_data.frame_condition:
                 global_data.original_frame = frame
+                global_data.frame_sequence += 1
                 if profile_start is not None:
                     global_data.capture_profile = {
                         "capture_id": next(_capture_ids),
@@ -55,6 +61,7 @@ def capture_loop():
                     }
                 else:
                     global_data.capture_profile = None
+                global_data.frame_condition.notify_all()
     finally:
         cap.release()
         global_data.camera_is_running = False

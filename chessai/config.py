@@ -5,7 +5,7 @@ REFERENCE_BOARD_IMAGE_PATH = "data/board.png"
 
 # Camera capture resolution is a request; the camera may choose another size.
 CAMERA_WIDTH = 1280
-CAMERA_HEIGHT = 960
+CAMERA_HEIGHT = 720
 PIECE_DETECTION_CONFIDENCE = 0.35
 
 # Visualization coordinates are in pixels on data/board.png, not the camera image.

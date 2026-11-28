@@ -40,6 +40,11 @@ class PieceDetector:
             "R_P": "rp",
             "R_R": "rr",
         }
+        self.cell_boxes = np.asarray(CELL_RECTANGLES, dtype=np.float64).reshape(90, 4)
+        cell_area = (self.cell_boxes[0, 2] - self.cell_boxes[0, 0]) * (
+            self.cell_boxes[0, 3] - self.cell_boxes[0, 1]
+        )
+        self.min_overlap_area = 0.3 * cell_area  # 750.0 for 50x50 cells
         self.model = YOLO26sNCNNDetector(
             model_dir=model_dir,
             class_names=self.class_names,
@@ -59,20 +64,32 @@ class PieceDetector:
         boxes, scores, cls_inds = self.model.detect(image, visualize, profile=profile)
 
         with span(profile, "grid_snap_ms"):
-            board = ["" for _ in CELL_RECTANGLES]
-            for cell_index, rect in enumerate(CELL_RECTANGLES):
-                cell_area = (rect[2] - rect[0]) * (rect[3] - rect[1])
-                candidates = [
-                    detection_index
-                    for detection_index, box in enumerate(boxes)
-                    if self.intersection_area(rect, box) > 0.3 * cell_area
-                ]
-                if candidates:
-                    best_index = max(candidates, key=lambda i: scores[i])
-                    class_id = int(cls_inds[best_index])
-                    label = self.class_names[class_id]
+            board = np.full(len(self.cell_boxes), "", dtype=object)
+            detections = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+            if len(detections):
+                cells = self.cell_boxes[:, None, :]
+                dets = detections[None, :, :]
+                overlap_w = np.clip(
+                    np.minimum(cells[..., 2], dets[..., 2])
+                    - np.maximum(cells[..., 0], dets[..., 0]),
+                    0,
+                    None,
+                )
+                overlap_h = np.clip(
+                    np.minimum(cells[..., 3], dets[..., 3])
+                    - np.maximum(cells[..., 1], dets[..., 1]),
+                    0,
+                    None,
+                )
+                valid = overlap_w * overlap_h > self.min_overlap_area
+                masked_scores = np.where(
+                    valid, np.asarray(scores, dtype=np.float64)[None, :], -np.inf
+                )
+                best = masked_scores.argmax(axis=1)
+                for cell_index in np.flatnonzero(valid.any(axis=1)):
+                    label = self.class_names[int(cls_inds[best[cell_index]])]
                     board[cell_index] = self.label_to_board_piece[label]
-            board = np.asarray(board, dtype=object).reshape(10, 9)
+            board = board.reshape(10, 9)
 
         with span(profile, "grid_overlay_ms"):
             if visualize is not None:

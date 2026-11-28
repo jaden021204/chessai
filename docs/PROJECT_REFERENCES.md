@@ -120,6 +120,31 @@ technology, identifying whether it is directly used or background reading.
     without requiring a plotting package. It does not assert which module is
     the bottleneck.
 
+## Performance optimizations
+
+21. **OpenCV VideoCapture / V4L2 documentation** —
+    https://docs.opencv.org/4.x/d4/d15/group__videoio__flags__base.html.
+    Used in `chessai/camera_manager.py` for `CAP_V4L2`, `CAP_PROP_FOURCC`
+    (MJPG before the size), and `CAP_PROP_BUFFERSIZE`.
+22. **OpenCV `findHomography` documentation** —
+    https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html. Used in
+    `chessai/vision/board_aligner.py` for the 5 px RANSAC threshold.
+23. **Python `threading.Condition` and `collections.deque`** —
+    https://docs.python.org/3/library/threading.html and
+    https://docs.python.org/3/library/collections.html. Used for the
+    event-driven frame handoff (`chessai/global_data.py`,
+    `chessai/camera_manager.py`, `chessai/app.py`) and the 3-frame
+    stability buffer (`chessai/vision/board_stabilizer.py`).
+24. **NumPy broadcasting** — https://numpy.org/doc/stable/user/basics.broadcasting.html.
+    Used for the vectorized 90-intersection snapping in
+    `chessai/vision/piece_detector.py`.
+25. **ncnn Option / CPU powersave** — https://github.com/Tencent/ncnn.
+    `lightmode` and `set_cpu_powersave(2)` in `chessai/dnn/ncnn_runtime.py`.
+26. **Python `subprocess` and `atexit`/`signal`** —
+    https://docs.python.org/3/library/subprocess.html. Used for the persistent
+    Pikafish process and clean shutdown in `chessai/game/pikafish_engine.py`
+    and `chessai/app.py`.
+
 ## Earlier components and unknowns
 
 - The original ChessAI README credits **YOLOX**

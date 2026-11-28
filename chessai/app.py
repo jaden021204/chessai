@@ -3,6 +3,7 @@ import atexit
 import argparse
 import logging
 import pathlib
+import signal
 import threading
 import time
 
@@ -19,9 +20,10 @@ from chessai import global_data
 from chessai import config, profiling
 from chessai.vision.board_aligner import BoardAligner
 from chessai.vision.piece_detector import PieceDetector
+from chessai.vision.board_stabilizer import BoardStabilizer
 from chessai.game.chess_engine import ChessEngine
 from chessai.visualization import draw_board_canvas
-from chessai.utils import list_camera_ports
+from chessai.utils import encode_image, list_camera_ports
 from chessai.camera_manager import start_camera
 
 aligner = BoardAligner(
@@ -37,56 +39,96 @@ piece_detector = PieceDetector(
 
 engine_path = os.environ.get("ENGINE_PATH", "")
 global_data.chess_engine = ChessEngine(engine_path)
+atexit.register(global_data.chess_engine.shutdown)
 
-def chessai_process(frame, profile=None, capture=None):
-    original_frame_viz = frame.copy()
+DEBUG_FRAME_TTL_SECONDS = 2.0
+_visualization_key = None
+
+
+def debug_frames_requested():
+    last = global_data.last_debug_request
+    return last is not None and time.monotonic() - last <= DEBUG_FRAME_TTL_SECONDS
+
+
+def chessai_process(frame, profile=None):
+    """Align the frame and detect pieces; returns the raw detected 10x9 board."""
+    want_debug = debug_frames_requested()
+    original_frame_viz = frame.copy() if want_debug else None
     with profiling.span(profile, "align_ms"):
         _, board_image = aligner.process(frame, visualize=original_frame_viz, profile=profile)
-    board_image_viz = board_image.copy()
+    board_image_viz = board_image.copy() if want_debug else None
     board_array = piece_detector.detect(board_image, visualize=board_image_viz, profile=profile)
+
+    if want_debug:
+        target_height = 640
+        with profiling.span(profile, "debug_render_ms"):
+            original_frame_viz = imutils.resize(original_frame_viz, height=target_height)
+            board_image_viz = imutils.resize(board_image_viz, height=target_height)
+            top_row = cv2.hconcat([board_image_viz, original_frame_viz])
+        with global_data.frame_lock:
+            global_data.debug_frame = top_row
+            global_data.debug_aligned_frame = board_image_viz
+            global_data.debug_markers_frame = original_frame_viz
+    return board_array
+
+
+def render_visualization(profile=None):
+    """Redraw and JPEG-encode the board only when the board or hint changes."""
+    global _visualization_key
     with global_data.board_lock:
-        global_data.board_array = board_array
-        global_data.board_capture_profile = capture
-
-    # Two images on the top
-    target_height = 640
-    with profiling.span(profile, "debug_render_ms"):
-        original_frame_viz = imutils.resize(original_frame_viz, height=target_height)
-        board_image_viz = imutils.resize(board_image_viz, height=target_height)
-        top_row = cv2.hconcat([board_image_viz, original_frame_viz])
-    with global_data.frame_lock:
-        global_data.debug_frame = top_row
-        global_data.debug_aligned_frame = board_image_viz
-        global_data.debug_markers_frame = original_frame_viz
-
-    # Visualize the board
+        board_array = global_data.board_array
+    if board_array is None:
+        return
     game = global_data.game_state
     hint = game.hint_move if game else None
     rotate_pieces = bool(game and game.player == "r")
+    key = (board_array.tobytes() if board_array.dtype != object
+           else tuple(map(tuple, board_array.tolist())), repr(hint), rotate_pieces)
+    if key == _visualization_key:
+        return
     with profiling.span(profile, "board_render_ms"):
         board_canvas = draw_board_canvas(board_array, hint, rotate_pieces)
-        board_canvas = imutils.resize(board_canvas, height=target_height)
+        board_canvas = imutils.resize(board_canvas, height=640)
+        encoded = encode_image(board_canvas)
     with global_data.frame_lock:
         global_data.visualization_frame = board_canvas
+        global_data.visualization_jpeg = encoded
+    _visualization_key = key
+
 
 def chessai_process_loop():
+    stabilizer = BoardStabilizer()
+    last_sequence = 0
     while True:
-        with global_data.frame_lock:
+        with global_data.frame_condition:
+            # Wake as soon as capture_loop() stores a new frame.
+            global_data.frame_condition.wait_for(
+                lambda: global_data.frame_sequence != last_sequence, timeout=1.0
+            )
+            if global_data.frame_sequence == last_sequence:
+                continue
+            last_sequence = global_data.frame_sequence
             frame = global_data.original_frame
             capture = global_data.capture_profile
-        if frame is not None:
-            sample = None
-            if profiling.profiler and capture:
-                with global_data.game_lock:
-                    game = global_data.game_state
-                    game_active = game is not None and game.winner is None
-                if game_active:
-                    sample = profiling.profiler.new_frame(capture.copy())
-            chessai_process(frame, profile=sample, capture=capture)
-            if sample:
-                sample.finish()
-        else:
-            time.sleep(0.05)
+        if frame is None:
+            continue
+        sample = None
+        if profiling.profiler and capture:
+            with global_data.game_lock:
+                game = global_data.game_state
+                game_active = game is not None and game.winner is None
+            if game_active:
+                sample = profiling.profiler.new_frame(capture.copy())
+        raw_board = chessai_process(frame, profile=sample)
+        stable = stabilizer.update(raw_board, capture)
+        if stable is not None:
+            stable_board, stable_capture = stable
+            with global_data.board_lock:
+                global_data.board_array = stable_board
+                global_data.board_capture_profile = stable_capture
+        render_visualization(sample)
+        if sample:
+            sample.finish()
 
 
 def game_clock_loop():
@@ -216,6 +258,15 @@ def main():
 
     def run_webapp():
         uvicorn.run(app, host=args.host, port=args.port, workers=1)
+
+    def handle_terminate(signum, frame):
+        # systemd stops the service with SIGTERM, which skips atexit handlers.
+        global_data.chess_engine.shutdown()
+        if profiling.profiler:
+            profiling.profiler.close()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, handle_terminate)
 
     # Start the web server first so the UI is reachable even without a camera
     threading.Thread(target=run_webapp, daemon=True).start()

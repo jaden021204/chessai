@@ -133,7 +133,8 @@ Use an appropriately signed build before distributing it.
    the app is closed; enter it again next time. `raspberrypi.local` is only a
    default and may not resolve on every phone.
 2. Tap **Debug View** and check the camera, aligned board/detections, and
-   camera/ARUCO markers. They are refreshed approximately once per second.
+   camera/ARUCO markers. The images refresh about once per second (game state polls every 100 ms).
+   Debug images are only rendered on the Pi while this screen requests them.
 3. Open its menu, tap **Play**, and choose Analyzer, your color, a board
    position, difficulty and timer. **vs Robot** is disabled. Android's
    **Master** uses the existing web **Expert** preset (depth 8). Timers are

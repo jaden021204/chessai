@@ -134,6 +134,9 @@ def new_game(data: NewGameRequest):
     with global_data.game_lock:
         operation = begin_operation()
     try:
+        start_engine_game = getattr(global_data.chess_engine, "new_game", None)
+        if start_engine_game:
+            engine_call(start_engine_game)
         engine_call(game.prepare, global_data.chess_engine, DIFFICULTY_DEPTHS[data.difficulty])
         with global_data.game_lock:
             game.start_clock()

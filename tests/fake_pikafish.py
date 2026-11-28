@@ -10,6 +10,8 @@ for line in sys.stdin:
     if command == "uci":
         print("id name Fake Pikafish", flush=True)
         print("uciok", flush=True)
+    elif command == "ucinewgame":
+        pass
     elif command == "isready":
         print("readyok", flush=True)
     elif command.startswith("position fen") and os.environ.get("FAKE_ENGINE_ERROR"):

@@ -54,7 +54,9 @@ v4l2-ctl --list-devices
 Your camera should appear as `/dev/video0` (or similar). USB webcams are one
 option; compatibility with a ribbon-cable Pi camera has not been verified.
 
-The app requests 1280x960 from the camera. The terminal prints the resolution
+On Linux the app opens the camera through V4L2 and requests MJPG at 1280x720
+(MJPG is requested first so the camera does not fall back to slow uncompressed
+YUYV), with a one-frame buffer to avoid stale frames. The terminal prints the resolution
 actually received when capture starts. Cameras may use a different size if
 they do not support the request. To list supported webcam formats, run
 `v4l2-ctl -d /dev/video0 --list-formats-ext` (replace `/dev/video0` with
@@ -127,7 +129,7 @@ clock continues while a move is validated and until the turn is accepted;
 COM's clock then runs while you physically place its suggested move. A side
 that runs out of time loses. Clocks run on the Pi even if the phone or browser
 disconnects; stopping or restarting ChessAI loses the current game and clocks.
-The screen refreshes about once per second, so it may show the result shortly
+The game state refreshes about ten times per second, so it may show the result shortly
 after the Pi's timer expires.
 
 Before calling Pikafish, the app checks piece counts, king/advisor/elephant
