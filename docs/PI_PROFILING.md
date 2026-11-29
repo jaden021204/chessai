@@ -8,9 +8,10 @@ the profiled run if you need to quantify that overhead.
 
 ## 1. Prepare
 
-1. Update `android-flutter-preview` on the Pi. First run `git status` in
-   `~/chessai`; do not overwrite local edits. Resolve any Git warning before
-   pulling. Make sure the game, camera and Pikafish work normally.
+1. Make sure your intended ChessAI branch is up to date on the Pi. First run
+   `git status` in `~/chessai`; do not overwrite local edits. Resolve any Git
+   warning before switching branches or pulling. Make sure the game, camera
+   and Pikafish work normally.
 2. Keep the phone or browser connected, and use your usual board, camera
    resolution, lighting, cooling and difficulty. Record those conditions and
    the Pi OS, power supply, model and engine versions in your report.
@@ -18,27 +19,86 @@ the profiled run if you need to quantify that overhead.
    game**. The separate remote controller remains running. The commands below
    assume the `chessai.service` described in `android_app/README.md` is set up.
 
-In a terminal **on the Pi**:
+## Start a measured session using the Android phone
+
+The phone does not switch profiling on by itself. First prepare the Pi in a
+terminal (directly on the Pi or over SSH); then use the phone to start
+ChessAI. The phone and Pi must be able to connect over the local network.
+The `chessai-control.service` and token must already be set up as described in
+`android_app/README.md`. Stopping `chessai.service` below ends the current
+game, but does not stop the separate controller.
+
+1. In a terminal **on the Pi**, prepare a fresh output path and stop the game
+   service:
 
 ```bash
 cd ~/chessai
 source .venv/bin/activate
 mkdir -p ~/chessai-profiles
-PROFILE_DIR="$HOME/chessai-profiles/$(date +%Y%m%d-%H%M%S)"
+PROFILE_DIR="$HOME/chessai-profiles/$(date +%Y%m%d-%H%M%S)-$$"
 echo "$PROFILE_DIR"
 systemctl --user stop chessai.service
-systemctl --user set-environment "CHESSAI_PROFILE_DIR=$PROFILE_DIR"
-systemctl --user start chessai.service
-systemctl --user unset-environment CHESSAI_PROFILE_DIR
-systemctl --user status chessai.service --no-pager
 ```
 
-`PROFILE_DIR` is a shell variable: keep this terminal open for the commands
-below. Write down its printed path in case the terminal closes. Each run needs
-a **new directory**; existing directories are never overwritten. The service
-inherits its existing `ENGINE_PATH`; its service file need not be edited.
-The controller can still operate the service, but do not restart the game
-service during this run: the one-time profiling setting has been removed.
+   Save the printed path. This creates only the parent folder, not the
+   run-specific folder. The profiler creates that folder on startup and refuses
+   to overwrite it if it already exists.
+
+2. Check for another server before starting. This command should print no line:
+
+```bash
+ss -ltnp | grep ':5678 ' || echo "No listener found on port 5678"
+```
+
+   If a listener is shown, identify and stop that specific process before
+   continuing. For example, stop an earlier manually launched ChessAI with
+   Ctrl+C in its terminal. The phone's controller normally uses port 5679;
+   it does not need to be stopped.
+
+3. Tell the user service manager to enable profiling for the next start:
+
+```bash
+systemctl --user set-environment "CHESSAI_PROFILE_DIR=$PROFILE_DIR"
+```
+
+4. On the phone, open **Start / Stop ChessAI**, enter the controller token if
+   requested, and tap **Start**. Wait for ChessAI to start. Do not start a
+   second copy manually.
+
+5. Back in the Pi terminal, check the service and that the profiler created its
+   files:
+
+```bash
+systemctl --user status chessai.service --no-pager
+ls -l "$PROFILE_DIR"
+```
+
+   The service should be active and the folder should contain `frames.csv`,
+   `engine.csv`, `resources.csv` and `metadata.txt`. If not, do not assume
+   recording is running: check the service status and the port, and resolve
+   any startup error first. The service inherits its existing `ENGINE_PATH`.
+
+6. Once the service is running, remove the setting from the service manager:
+
+```bash
+systemctl --user unset-environment CHESSAI_PROFILE_DIR
+```
+
+   The current process keeps profiling, but a later restart is unprofiled.
+   If startup fails or you decide not to record, also run this command to
+   avoid accidentally profiling a later start. Do not stop or restart ChessAI
+   from the phone during this session.
+
+`PROFILE_DIR` is a shell variable, so keep this terminal open for the commands
+below. In a new terminal, restore it using the exact path printed above:
+
+```bash
+PROFILE_DIR="/home/jaden021204/chessai-profiles/PASTE-YOUR-RUN-FOLDER-HERE"
+```
+
+Alternatively, instead of using the phone's **Start** button in step 4, run
+`systemctl --user start chessai.service` on the Pi after step 3 and continue
+with steps 5 and 6.
 
 If you normally run ChessAI manually instead of the service, stop any other
 ChessAI instance first. In the Pi terminal, use the same `cd`, activation,
@@ -70,10 +130,24 @@ terminal.
    wc -l "$PROFILE_DIR/frames.csv"
    ```
 
-   A completed file has **1001 lines**, including its header. If it does not
-   grow, check the game is active, camera works and the application logs
-   (`journalctl --user -u chessai.service -n 50 --no-pager`). Engine and
-   resource logging continue after 1,000 frames until ChessAI stops.
+   The line count includes the header: `1` means no frames saved yet, and
+   **1001 means all 1,000 frames are saved** (with the default settings).
+   There is no completion indicator in the phone app. Repeat the command to
+   see progress; collection pauses if no unfinished Analyzer game is active.
+   The default 20 warm-up frames are not written to this file.
+
+   If it does not grow, check that the game is active, the camera works, and
+   the service is running:
+
+   ```bash
+   systemctl --user status chessai.service --no-pager -l
+   journalctl --user -u chessai.service -n 50 --no-pager
+   ```
+
+   The journal may be unavailable on some Pi setups; an empty journal does
+   **not** by itself mean that recording failed. Check the CSV and service
+   status instead. Engine and resource logging continue after 1,000 frames
+   until ChessAI stops; see section 4 to stop and generate the report.
 
 `frames.csv` records the associated camera capture, actual capture dimensions,
 individual processing stages, whether homography updating was attempted and
