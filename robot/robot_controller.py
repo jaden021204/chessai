@@ -14,8 +14,8 @@ Two ways to use this file:
 * Run directly for standalone testing (no camera or match needed):
       python robot_controller.py                    # interactive menu
       python robot_controller.py --mock board       # reachability of all cells
-      python robot_controller.py --mock cellmove 0 0 1 0
-      python robot_controller.py --port /dev/ttyACM0 ping
+      python robot_controller.py --mock             # session, then cellmove
+      python robot_controller.py --port /dev/ttyACM0 ready
   Run `python robot_controller.py help` for all commands.
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ import importlib
 import logging
 import math
 import queue
+import re
 import shlex
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 log = logging.getLogger("robot")
 
@@ -81,7 +82,6 @@ MOVE_TIMEOUT_S = 60.0          # Z_DOWN alone is ~8.4 s at the default step spee
 HOME_TIMEOUT_S = 180.0         # worst case is roughly 45 s
 GRIP_SETTLE_S = 0.2            # pause after closing/opening the gripper
 
-EXPECTED_FIRMWARE = "SCARA_V02"
 DEFAULT_INO_PATH = Path(__file__).with_name("SCARA_GRBL_TEST_V01") / "SCARA_GRBL_TEST_V01.ino"
 DEFAULT_FQBN = "arduino:avr:uno"
 VISION_MODULE = "xiangqi_detect"  # imported lazily, only when it is really needed
@@ -161,14 +161,11 @@ class MockSerial:
         self.is_open = True
         self.silent = silent  # True = never answer (to test timeouts)
         self.timeout = SERIAL_READ_POLL_S
-        self.homed = False
         self.j1 = self.j2 = self.z = 0
         self.servo = 0
+        self.home_errors = []
         self.log = []  # every command received
         self._out = [b"SCARA_ROBOT_READY\n"]
-
-    def reset_input_buffer(self):
-        self._out.clear()
 
     def flush(self):
         pass
@@ -192,22 +189,27 @@ class MockSerial:
         time.sleep(min(self.timeout, 0.01))
         return b""
 
+    @property
+    def in_waiting(self):
+        return len(self._out)
+
     def _say(self, text):
         self._out.append(text.encode() + b"\n")
 
     def _reply(self, cmd):
-        if cmd == "PING":
-            self._say(f"ok PONG {EXPECTED_FIRMWARE}")
-        elif cmd == "STATUS":
-            self._say(f"ok STATUS homed={int(self.homed)} j1={self.j1} j2={self.j2} "
-                      f"z={self.z} servo={self.servo}")
-        elif cmd in ("HOME", "$H", "SESSION"):
-            self._say("Homing Z...")
-            self.homed, self.j1, self.j2, self.z = True, 0, 0, 0
-            self._say("ok SESSION" if cmd == "SESSION" else "ok")
-        elif cmd == "ZERO":
-            self.homed, self.j1, self.j2, self.z = True, 0, 0, 0
-            self._say("ok ZERO")
+        if cmd in ("HOME", "$H"):
+            for name in ("Z", "J1", "J2"):
+                self._say(f"Homing {name}...")
+                if name in self.home_errors:
+                    self._say(f"ERR HOME {name} seek timeout")
+                elif name == "Z":
+                    self.z = 0
+                elif name == "J1":
+                    self.j1 = 0
+                else:
+                    self.j2 = 0
+            self._say("Homing Complete")
+            self._say("ok")
         elif cmd in ("E1", "E0"):
             self._say("ok ENABLE" if cmd == "E1" else "ok DISABLE")
         elif cmd in ("OPEN", "CLOSE"):
@@ -219,13 +221,9 @@ class MockSerial:
             except ValueError:
                 self._say("ERR MOVE usage: MOVE <j1> <j2> <z>")
                 return
-            if not self.homed:
-                self._say("ERR MOVE not homed (send HOME or SESSION first)")
-                return
             self.j1, self.j2, self.z = j1, j2, z
             self._say("ok")
-        else:
-            self._say(f"ERR UNKNOWN {cmd}")
+        # The original firmware does not reply to unknown commands.
 
 
 # =============================================================================
@@ -240,41 +238,34 @@ class RobotController:
         self.mock = mock
         self._serial = None
         self._lock = threading.RLock()
-        self.firmware = None
+        self.homed = False
+        self._faulted = False
 
     # ---- connection ---------------------------------------------------------
     @property
     def connected(self):
         return self._serial is not None and self._serial.is_open
 
-    def connect(self, auto_flash=False):
-        """Open the port and verify the firmware. Never flashes unless auto_flash=True."""
+    def connect(self):
+        """Open the port and wait for the startup banner; no firmware is flashed."""
         with self._lock:
+            if self._faulted:
+                raise RobotError("Serial state is uncertain. Inspect the robot and "
+                                 "restart the controller before reconnecting.")
             if self.connected:
                 return
             self._open_port()
             try:
                 self._wait_for_boot()
-                self.firmware = self.ping()
-            except RobotError:
+            except (RobotError, OSError):
                 self.close()
                 raise
-            if self.firmware == EXPECTED_FIRMWARE:
-                log.info("Connected to %s, firmware %s.", self.port, self.firmware)
-                return
-            message = (f"Arduino firmware is '{self.firmware}', expected '{EXPECTED_FIRMWARE}'. "
-                       "Flash it with: python robot_controller.py flash")
-            if not auto_flash or self.mock:
-                log.warning(message)
-                return
-            log.warning("%s Flashing now (auto_flash requested).", message)
-            self.close()
-            flash_firmware(port=self.port)
-            self.connect(auto_flash=False)
+            log.info("Startup banner received on %s; home before moving.", self.port)
 
     def close(self):
         with self._lock:
             ser, self._serial = self._serial, None
+            self.homed = False
             if ser is not None:
                 try:
                     ser.close()
@@ -288,6 +279,10 @@ class RobotController:
         return self
 
     def __exit__(self, *exc_info):
+        self.close()
+
+    def _abort_connection(self):
+        self._faulted = True
         self.close()
 
     def _open_port(self):
@@ -306,19 +301,20 @@ class RobotController:
             raise RobotError(f"Cannot open serial port {self.port}: {exc}") from exc
 
     def _wait_for_boot(self):
-        """Wait for the boot banner; if it is missed the board may already be running."""
+        """Require the startup banner; it does not identify a firmware version."""
         deadline = time.monotonic() + BOOT_TIMEOUT_S
         while time.monotonic() < deadline:
             line = self._serial.readline().decode("ascii", "replace").strip()
             if "SCARA_ROBOT_READY" in line:
                 return
-        log.info("No boot banner seen; assuming the Arduino is already running.")
+        raise RobotTimeout("Arduino startup banner not received; check the port, "
+                           "firmware and connection. No commands were sent.")
 
     # ---- low-level commands -------------------------------------------------
     @staticmethod
     def _timeout_for(command):
         name = command.split(None, 1)[0].upper()
-        if name in ("HOME", "$H", "SESSION"):
+        if name in ("HOME", "$H"):
             return HOME_TIMEOUT_S
         if name == "MOVE":
             return MOVE_TIMEOUT_S
@@ -327,59 +323,89 @@ class RobotController:
         return DEFAULT_COMMAND_TIMEOUT_S
 
     def send(self, command, timeout=None):
-        """Send one command; return the Arduino's "ok ..." line.
-
-        Raises RobotError for an "ERR ..." reply and RobotTimeout if no reply
-        arrives in time. After a timeout the port is closed (which also resets
-        the Arduino) because a late "ok" would otherwise be matched to the next
-        command; reconnect and start a new session afterwards.
-        """
+        """Send a supported command and check its entire response."""
         with self._lock:
             if not self.connected:
                 raise RobotError("Robot is not connected (call connect() first).")
+            command = command.strip().upper()
+            parts = command.split()
+            name = parts[0] if parts else ""
+            if name == "MOVE":
+                if (len(parts) != 4 or
+                        any(not re.fullmatch(r"[+-]?[0-9]+", p) for p in parts[1:]) or
+                        any(not -(2**31) <= int(p) < 2**31 for p in parts[1:])):
+                    raise RobotError("MOVE requires exactly three signed 32-bit step values.")
+                if not self.homed:
+                    raise RobotError("Robot is not homed; send HOME before MOVE.")
+                command = " ".join(parts)
+            elif name not in ("HOME", "$H", "OPEN", "CLOSE", "E1", "E0") or len(parts) != 1:
+                raise RobotError(f"Unsupported firmware command: {command}")
+            is_home = name in ("HOME", "$H")
+            if is_home:
+                self.homed = False
             timeout = self._timeout_for(command) if timeout is None else timeout
             ser = self._serial
             try:
-                ser.reset_input_buffer()
+                if ser.in_waiting:
+                    pending = ser.readline().decode("ascii", "replace").strip()
+                    self._abort_connection()
+                    raise RobotError(f"Unexpected pending serial output: {pending!r}. "
+                                     "Position is unknown; inspect the robot before reconnecting.")
                 log.debug("-> %s", command)
-                ser.write((command + "\n").encode("ascii"))
-                ser.flush()
+                data = (command + "\n").encode("ascii")
+                if ser.write(data) != len(data):
+                    self._abort_connection()
+                    raise RobotError("Incomplete serial write; position is unknown.")
             except OSError as exc:
-                self.close()
+                self._abort_connection()
                 raise RobotError(f"Serial write failed: {exc}") from exc
 
             deadline = time.monotonic() + timeout
+            errors = []
+            home_progress = []
             while True:
                 if time.monotonic() > deadline:
-                    self.close()
+                    self._abort_connection()
+                    details = f" Reported errors: {'; '.join(errors)}." if errors else ""
                     raise RobotTimeout(f"No reply to '{command}' within {timeout:.0f} s; "
-                                       "port closed, reconnect and re-home.")
+                                       "port closed. The robot may still be moving; "
+                                       f"inspect it before reconnecting and re-homing.{details}")
                 try:
                     raw = ser.readline()
                 except OSError as exc:
-                    self.close()
+                    self._abort_connection()
                     raise RobotError(f"Serial read failed: {exc}") from exc
                 line = raw.decode("ascii", "replace").strip()
                 if not line:
                     continue
                 lowered = line.lower()
                 log.debug("<- %s", line)
-                if lowered.startswith("ok"):
+                if line == "SCARA_ROBOT_READY":
+                    self._abort_connection()
+                    raise RobotError("Arduino reset during a command; position is unknown.")
+                if lowered == "ok" or lowered.startswith("ok "):
+                    if errors:
+                        self.homed = False
+                        raise RobotError(f"Arduino reported: {'; '.join(errors)}")
+                    if is_home:
+                        expected = ["Homing Z...", "Homing J1...", "Homing J2...", "Homing Complete"]
+                        if home_progress != expected:
+                            self._abort_connection()
+                            raise RobotError("Incomplete HOME response; position is unknown.")
+                        self.homed = True
                     return line
                 if lowered.startswith("err"):
-                    raise RobotError(f"Arduino rejected '{command}': {line}")
+                    errors.append(line)
+                    self.homed = False
+                    log.error("Arduino reported %s; waiting for the command to finish.", line)
+                    continue
+                if is_home and line.startswith("Homing "):
+                    home_progress.append(line)
                 log.info("[arduino] %s", line)
 
-    def ping(self):
-        """Return the firmware version string reported by the Arduino."""
-        reply = self.send("PING")
-        parts = reply.split()
-        return parts[2] if len(parts) >= 3 else ""
-
     def status(self):
-        """Return the firmware's STATUS line as a dict of strings."""
-        reply = self.send("STATUS")
-        return dict(p.split("=", 1) for p in reply.split() if "=" in p)
+        """Return local controller state, not measured firmware or physical state."""
+        return {"connected": self.connected, "homed_in_this_connection": self.homed}
 
     def home(self):
         self.send("HOME")
@@ -415,7 +441,7 @@ class RobotController:
                 except queue.Empty:
                     break
         log.info("Starting robot session (homing)...")
-        self.send("SESSION")
+        self.home()
         if go_to_safe_zone:
             self.go_to_safe_zone()
         log.info("Robot session ready.")
@@ -451,22 +477,6 @@ class RobotController:
         """Pick the piece on board cell (r1, c1) and place it on (r2, c2)."""
         self.pick_and_place(grid_to_mm(r1, c1), grid_to_mm(r2, c2))
         self.go_to_safe_zone()
-
-    def recover(self):
-        """Best effort after a failed move: lift Z and release the gripper."""
-        if not self.connected:
-            return
-        try:
-            self.lift_in_place()
-            self.servo_open()
-        except (RobotError, KeyError, ValueError) as exc:
-            log.error("Recovery failed: %s", exc)
-
-    def lift_in_place(self):
-        """Raise Z without changing the joint angles."""
-        status = self.status()
-        self.send_move_cmd(int(status["j1"]), int(status["j2"]), Z_UP)
-
 
 # =============================================================================
 # 6. FIRMWARE FLASHING (only when explicitly requested)
@@ -535,10 +545,12 @@ def run_execution_loop(vision=None, controller=None, stop_event=None, poll_s=0.1
             execute_move(controller, vision, best_move)
         except RobotError as exc:
             log.error("[ROBOT EXECUTOR] Move %s failed: %s", best_move, exc)
-            controller.recover()
+            stop_event.set()
+            break
         except Exception:
             log.exception("[ROBOT EXECUTOR] Unexpected error during %s", best_move)
-            controller.recover()
+            stop_event.set()
+            break
         else:
             last_executed_move = best_move
             log.info("[ROBOT EXECUTOR] Move complete.")
@@ -628,20 +640,19 @@ def robot_execution_loop():
 # 9. STANDALONE TEST MODE
 # =============================================================================
 HELP_TEXT = """Commands (no hardware needed for: ik, board, help):
-  ping                      check the Arduino answers and show firmware version
-  status                    show homed flag, tracked steps and servo angle
+  ready                     show that the startup banner was received
+  status                    show local connection and homing state (not physical position)
   home                      HOME (home all axes)
   session                   match start: home, reset state, go to safe zone
   open | close              servo sweep
   enable | disable          motor drivers on / off (E1 / E0)
-  zero                      treat the current pose as home (no motion)
   move J1 J2 Z              raw MOVE in steps
   xy X Y [down]             move to X,Y mm (Z up unless 'down')
   cell R C [down]           move above board cell (row 0..9, col 0..8)
   cellmove R1 C1 R2 C2      full pick-and-place between two board cells
   testmove UCI              like cellmove but uses the vision script's uci_to_coords
   safe                      go to the safe zone
-  raw TEXT...               send any firmware command
+  raw TEXT...               send a supported firmware command
   ik X Y                    show joint steps for X,Y mm
   board                     show which board cells the arm can reach
   run                       execute vs.move_queue until Ctrl+C
@@ -695,8 +706,8 @@ def execute_command(controller, tokens, out=print):
 
 def _hardware_command(controller, name, args, out):
     z_of = lambda a: Z_DOWN if a and a[-1].lower() == "down" else Z_UP
-    if name == "ping":
-        out(f"Arduino OK, firmware {controller.ping()}")
+    if name == "ready":
+        out("Startup banner received; firmware version and current readiness are not verified.")
     elif name == "status":
         out(controller.status())
     elif name == "home":
@@ -707,8 +718,6 @@ def _hardware_command(controller, name, args, out):
         getattr(controller, f"servo_{name}")(); out(f"{name} done.")
     elif name in ("enable", "disable"):
         out(controller.send("E1" if name == "enable" else "E0"))
-    elif name == "zero":
-        out(controller.send("ZERO"))
     elif name == "move":
         controller.send_move_cmd(int(args[0]), int(args[1]), int(args[2])); out("Moved.")
     elif name == "xy":
@@ -755,8 +764,6 @@ def main(argv=None):
     parser.add_argument("--baud", type=int, default=BAUD_RATE)
     parser.add_argument("--mock", action="store_true",
                         help="use a simulated Arduino (no hardware)")
-    parser.add_argument("--auto-flash", action="store_true",
-                        help="flash the firmware if the version on the Arduino differs")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="see 'help'")
     args = parser.parse_args(argv)
@@ -765,8 +772,6 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     controller = RobotController(args.port, args.baud, mock=args.mock)
     try:
-        if args.auto_flash and args.command and args.command[0].lower() not in _NO_HARDWARE:
-            controller.connect(auto_flash=True)
         if args.command:
             execute_command(controller, args.command)
         else:
