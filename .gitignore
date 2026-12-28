@@ -15,3 +15,5 @@ android_app/.flutter-plugins*
 android_app/build/
 android_app/android/
 android_app/assets/
+robot/live_samples.json
+robot/live_calibration.json

@@ -145,6 +145,17 @@ technology, identifying whether it is directly used or background reading.
     Pikafish process and clean shutdown in `chessai/game/pikafish_engine.py`
     and `chessai/app.py`.
 
+## Live-camera robot positions
+
+27. **OpenCV ArUco detection** — https://docs.opencv.org/4.x/d9/d6d/tutorial_table_of_content_aruco.html.
+    `cv2.aruco.ArucoDetector` with `DICT_4X4_250` in `chessai/vision/live_locator.py`.
+28. **OpenCV `findHomography`** — https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html.
+    Raw-pixel to board-plane (mm) mapping from the 25.2 mm markers.
+29. **Kabsch / orthogonal Procrustes fit (SVD)** — https://en.wikipedia.org/wiki/Kabsch_algorithm.
+    Board-to-robot rigid transform in `live_locator.fit_board_to_robot`.
+30. **Two-link planar arm forward kinematics** — standard trigonometry;
+    matches the inverse kinematics already in `robot/robot_controller.py`.
+
 ## Earlier components and unknowns
 
 - The original ChessAI README credits **YOLOX**

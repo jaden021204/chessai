@@ -112,3 +112,49 @@ finds only 51 of 90 board points reachable using the supplied constants; it
 does not check collisions, joint limits, calibration, or actual hardware.
 Verify the board position and home pose before attempting physical moves.
 `GRAVEYARD_POS` is retained but not used automatically.
+
+## Live-camera position measurement (`live_position.py`)
+
+`live_position.py` is a standalone helper. It is **not** imported by ChessAI's
+game loop and does not change the ARUCO alignment or the 10x9 board detection.
+It uses the **raw** camera view, the board's four 25.2 mm ARUCO markers (IDs
+0-3, same dictionary as the game) as the ruler, and one extra marker (default
+ID 10, same size) stuck on the gripper/end effector. It reuses `L1`, `L2` from
+`robot_controller.py`. Pieces are located from the centre of the YOLO box on
+the raw frame, using the detected class as-is (no colour guessing).
+
+By default it downloads one snapshot from the running ChessAI
+(`/api/vision/original_snapshot`), so the camera is not opened twice. Use
+`--image file.jpg` for a saved image, or `--camera N` only while ChessAI is
+stopped. Run from the `chessai` folder with the virtual environment active:
+
+```bash
+# 1. Robot parked at home (J1=0, J2=0), gripper marker visible to the camera
+python robot/live_position.py sample --home
+# 2. A second known pose, e.g. J1=30, J2=40 degrees (a third pose also checks for a mirror)
+python robot/live_position.py sample --j1 30 --j2 40
+# 3. Fit and save robot/live_calibration.json
+python robot/live_position.py fit
+# 4. Measure the robot marker and every piece (add --annotate out.jpg, --json)
+python robot/live_position.py measure
+```
+
+`sample --home` prints the marker's position in the board frame and its
+distance to each board marker. One pose cannot give the rotation; `fit` needs a
+second pose, or one pose plus `--x-axis-deg` (the direction of robot +X in the
+board frame). `fit` warns when samples disagree by more than 5 mm and refuses to
+save above 15 mm unless `--force` is given. `clear` deletes the samples.
+`robot/live_samples.json` and `robot/live_calibration.json` are git-ignored.
+
+The Android app shows the same result under **Debug View -> menu -> Robot
+Positions** (`GET /api/robot/live_positions`). It runs only when you tap
+**Measure now**; it loads a second NCNN model (2 threads) on first use, so
+expect a short slowdown of the live game during that one measurement.
+
+**Limits (not verified on real hardware):** the lens is not calibrated, and all
+points are treated as lying on the marker plane. Pieces and a marker above the
+board shift sideways when the camera is not directly overhead, so mount the
+gripper marker at roughly piece-centre height and check the accuracy yourself.
+The home pose J1=0 / J2=0 is assumed to point along +X; the sample distances
+and the reported fit error show whether that holds. Positions are not sent to
+the robot automatically.

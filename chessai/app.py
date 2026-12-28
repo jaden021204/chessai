@@ -223,7 +223,7 @@ def main():
     pathlib.Path(global_data.data_root).mkdir(parents=True, exist_ok=True)
 
     # Import these after setting data_root
-    from chessai.routers import system_monitor, xiangqi, camera, vision
+    from chessai.routers import system_monitor, xiangqi, camera, vision, robot_position
     from chessai.utils import extract_frontend_dist
     from chessai.database import engine, Base
 
@@ -252,6 +252,7 @@ def main():
     app.include_router(system_monitor.router)
     app.include_router(camera.router)
     app.include_router(vision.router)
+    app.include_router(robot_position.router)
     app.mount(
         "/", StaticFiles(directory=static_folder, html=True), name="static"
     )

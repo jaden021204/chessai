@@ -135,6 +135,9 @@ Use an appropriately signed build before distributing it.
 2. Tap **Debug View** and check the camera, aligned board/detections, and
    camera/ARUCO markers. The images refresh about once per second (game state polls every 100 ms).
    Debug images are only rendered on the Pi while this screen requests them.
+   In the Debug View menu, **Robot Positions** > **Measure now** runs one on-demand
+   YOLO/ARUCO measurement of the raw camera view (needs the gripper marker and
+   `robot/live_position.py fit`; see `robot/README.md`). It is never polled.
 3. Open its menu, tap **Play**, and choose Analyzer, your color, a board
    position, difficulty and timer. **vs Robot** is disabled. Android's
    **Master** uses the existing web **Expert** preset (depth 8). Timers are

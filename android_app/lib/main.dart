@@ -130,7 +130,14 @@ class PiApi {
   void close() => _client.close(force: true);
 }
 
-enum Screen { main, setup, board, debug }
+enum Screen { main, setup, board, debug, robot }
+
+String formatMm(Object? value) {
+  if (value is List && value.length == 2 && value[0] is num && value[1] is num) {
+    return '(${(value[0] as num).toStringAsFixed(1)}, ${(value[1] as num).toStringAsFixed(1)}) mm';
+  }
+  return 'n/a';
+}
 
 class Home extends StatefulWidget {
   const Home({super.key});
@@ -157,6 +164,9 @@ class _HomeState extends State<Home> {
   int connectionVersion = 0;
   int actionVersion = 0;
   String? controllerToken;
+  Map<String, dynamic>? robotResult;
+  bool robotBusy = false;
+  String? robotError;
   Timer? timer;
   Timer? imageTimer;
 
@@ -234,6 +244,26 @@ class _HomeState extends State<Home> {
       }
     } finally {
       loadingImages = false;
+    }
+  }
+
+  // One manual measurement; the Pi runs YOLO on a raw camera frame only when asked.
+  Future<void> measureRobot() async {
+    if (robotBusy) return;
+    final version = connectionVersion;
+    setState(() {
+      robotBusy = true;
+      robotError = null;
+    });
+    try {
+      final data = await api.json('/api/robot/live_positions', longRunning: true);
+      if (mounted && version == connectionVersion) setState(() => robotResult = data);
+    } catch (error) {
+      if (mounted && version == connectionVersion) {
+        setState(() => robotError = error.toString());
+      }
+    } finally {
+      if (mounted) setState(() => robotBusy = false);
     }
   }
 
@@ -498,6 +528,7 @@ class _HomeState extends State<Home> {
                     Screen.setup => setupMenu(),
                     Screen.board => boardPage(yourTurn),
                     Screen.debug => debugPage(),
+                    Screen.robot => robotPage(),
                   },
                 ),
               ],
@@ -715,9 +746,14 @@ class _HomeState extends State<Home> {
             PopupMenuButton<String>(
               tooltip: 'Menu',
               icon: const Icon(Icons.menu, color: cream),
-              onSelected: (value) => navigate(value == 'play' ? Screen.setup : Screen.main),
+              onSelected: (value) => navigate(switch (value) {
+                'play' => Screen.setup,
+                'robot' => Screen.robot,
+                _ => Screen.main,
+              }),
               itemBuilder: (context) => [
                 const PopupMenuItem(value: 'play', child: Text('Play')),
+                const PopupMenuItem(value: 'robot', child: Text('Robot Positions')),
                 const PopupMenuItem(value: 'main', child: Text('Main Menu')),
               ],
             ),
@@ -730,6 +766,66 @@ class _HomeState extends State<Home> {
           Expanded(child: debugImage('Camera / markers', '/api/vision/debug_markers_frame')),
         ],
       );
+
+  Widget robotPage() {
+    final result = robotResult;
+    final plane = result?['plane'] as Map<String, dynamic>?;
+    final marker = result?['robot_marker'] as Map<String, dynamic>?;
+    final pieces = (result?['pieces'] as List?) ?? const [];
+    final warnings = (result?['warnings'] as List?) ?? const [];
+    const style = TextStyle(color: cream);
+    return Column(
+      children: [
+        SizedBox(height: 52, child: Row(children: [
+          IconButton(
+            tooltip: 'Back',
+            icon: const Icon(Icons.arrow_back, color: cream),
+            onPressed: () => navigate(Screen.debug),
+          ),
+          const Expanded(child: Text('Robot Positions', textAlign: TextAlign.center,
+              style: TextStyle(color: red, fontWeight: FontWeight.bold, fontSize: 24))),
+          const SizedBox(width: 48),
+        ])),
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: ActionButton(
+              label: robotBusy ? 'Measuring...' : 'Measure now',
+              onPressed: robotBusy ? null : measureRobot),
+        ),
+        if (robotError != null)
+          Padding(padding: const EdgeInsets.all(8),
+              child: Text(robotError!, style: const TextStyle(color: Colors.white))),
+        Expanded(
+          child: result == null
+              ? const Center(child: Text('Tap Measure now. Positions come from the raw camera view, '
+                  'not the aligned board.', textAlign: TextAlign.center, style: style))
+              : ListView(padding: const EdgeInsets.all(8), children: [
+                  if (result['calibrated'] != true)
+                    const Text('Not calibrated: robot coordinates unavailable.', style: style),
+                  if (plane != null)
+                    Text('Plane fit error ${(plane['rms_mm'] as num).toStringAsFixed(2)} mm, '
+                        'marker side ${(plane['mean_marker_side_mm'] as num).toStringAsFixed(2)} mm',
+                        style: style),
+                  Text(marker == null
+                      ? 'Robot marker not visible'
+                      : 'Robot marker: board ${formatMm(marker['board_mm'])}, '
+                          'robot ${formatMm(marker['robot_mm'])}, '
+                          'from base ${marker['distance_from_base_mm'] ?? 'n/a'} mm',
+                      style: style),
+                  for (final warning in warnings) Text('Warning: $warning', style: style),
+                  const Divider(color: cream),
+                  Text('${pieces.length} pieces', style: style),
+                  for (final piece in pieces)
+                    if (piece is Map<String, dynamic>)
+                      Text('${piece['label']}  board ${formatMm(piece['board_mm'])}  '
+                          'robot ${formatMm(piece['robot_mm'])}'
+                          '${piece['reachable'] == false ? '  (out of reach)' : ''}',
+                          style: style),
+                ]),
+        ),
+      ],
+    );
+  }
 
   Widget debugImage(String label, String path) => Column(
         children: [

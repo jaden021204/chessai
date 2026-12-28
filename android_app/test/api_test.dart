@@ -77,4 +77,10 @@ void main() {
       await server.close(force: true);
     }
   });
+
+  test('formats robot positions and tolerates missing values', () {
+    expect(formatMm([12.34, -5.0]), '(12.3, -5.0) mm');
+    expect(formatMm(null), 'n/a');
+    expect(formatMm([1]), 'n/a');
+  });
 }

@@ -1,0 +1,223 @@
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from fastapi import HTTPException
+
+from chessai import config, global_data
+from chessai.routers import robot_position
+from chessai.vision import live_locator as ll
+
+REF = cv2.imread(str(ll.REPO_ROOT / config.REFERENCE_ARUCO_IMAGE_PATH))
+_REF_MARKERS = ll.detect_markers(REF)
+# Reference image scale for 25.2 mm markers, measured the same way as the code under test.
+PX_PER_MM = np.mean([np.linalg.norm(c[(k + 1) % 4] - c[k])
+                     for i, c in _REF_MARKERS.items() if i in ll.BOARD_MARKER_IDS
+                     for k in range(4)]) / ll.MARKER_SIZE_MM
+# Warp the 1250x1170 reference into a 1280x720 "camera" view (shrink + mild perspective).
+CAMERA_H = np.array([[0.55, 0.05, 20.0], [0.0, 0.5, 10.0], [0.00002, 0.00001, 1.0]])
+
+
+def scene(robot_center_ref_px=None):
+    image = REF.copy()
+    if robot_center_ref_px is not None:
+        marker = cv2.aruco.generateImageMarker(
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250), ll.DEFAULT_ROBOT_MARKER_ID, 99)
+        x, y = (int(v) for v in robot_center_ref_px)
+        image[y - 49:y + 50, x - 49:x + 50] = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
+    return cv2.warpPerspective(image, CAMERA_H, (1280, 720), borderValue=(255, 255, 255))
+
+
+def ref_px_to_board_mm(u, v):
+    return (u - 25.0) / PX_PER_MM, -(v - 25.0) / PX_PER_MM
+
+
+class FakeYolo:
+    def __init__(self, ref_centers):
+        self.ref_centers = ref_centers
+
+    def detect(self, image):
+        boxes, scores, classes = [], [], []
+        for (u, v), cls in self.ref_centers:
+            cx, cy, _ = CAMERA_H @ np.array([u, v, 1.0])
+            w = CAMERA_H[2] @ np.array([u, v, 1.0])
+            cx, cy = cx / w, cy / w
+            boxes.append([cx - 20, cy - 20, cx + 20, cy + 20])
+            scores.append(0.9)
+            classes.append(cls)
+        return np.array(boxes), np.array(scores), np.array(classes)
+
+
+class LayoutAndPlaneTests(unittest.TestCase):
+    def test_layout_uses_marker_size_for_scale(self):
+        layout = ll.reference_layout_mm(REF)
+        side = np.linalg.norm(layout[0][1] - layout[0][0])
+        self.assertAlmostEqual(side, 25.2, delta=0.3)
+        self.assertGreater(layout[1][0][0], 250)  # marker 1 is far to the right
+
+    def test_plane_fit_recovers_marker_size_and_positions(self):
+        layout = ll.reference_layout_mm(REF)
+        frame = scene((600, 500))
+        markers = ll.detect_markers(frame)
+        H, info = ll.fit_board_homography(markers, layout)
+        self.assertEqual(info["markers_used"], [0, 1, 2, 3])
+        self.assertLess(info["rms_mm"], 0.5)
+        self.assertAlmostEqual(info["mean_marker_side_mm"], 25.2, delta=0.4)
+        centre = ll.marker_center_board_mm(H, markers[ll.DEFAULT_ROBOT_MARKER_ID])
+        expected = ref_px_to_board_mm(600, 500)
+        np.testing.assert_allclose(centre, expected, atol=0.7)
+
+    def test_too_few_markers_is_an_error(self):
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.fit_board_homography({0: np.zeros((4, 2))}, ll.reference_layout_mm(REF))
+
+
+class RobotMathTests(unittest.TestCase):
+    def test_home_forward_kinematics(self):
+        x, y = ll.forward_kinematics(0, 0)
+        self.assertAlmostEqual(x, 370.0)
+        self.assertAlmostEqual(y, 0.0)
+
+    def test_fk_matches_robot_controller_ik(self):
+        import sys
+        sys.path.insert(0, str(ll.REPO_ROOT / "robot"))
+        import robot_controller as rc
+        self.assertEqual((rc.L1, rc.L2), (ll.DEFAULT_L1, ll.DEFAULT_L2))
+        j1, j2 = rc.inverse_kinematics(250.0, 90.0)
+        x, y = ll.forward_kinematics(j1 / rc.STEPS_PER_DEG_J1, j2 / rc.STEPS_PER_DEG_J2)
+        self.assertAlmostEqual(x, 250.0, delta=1.0)
+        self.assertAlmostEqual(y, 90.0, delta=1.0)
+
+    def test_fit_recovers_known_rotation_and_base(self):
+        angle = math.radians(25)
+        rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+        base = np.array([40.0, -60.0])  # robot base in board frame
+        robot = np.array([[370.0, 0.0], [250.0, 120.0], [300.0, -80.0]])
+        board = robot @ rot.T + base
+        fit = ll.fit_board_to_robot(board, robot)
+        self.assertLess(fit["rms_mm"], 1e-6)
+        self.assertFalse(fit["mirrored"])
+        np.testing.assert_allclose(ll.robot_base_in_board(fit), base, atol=1e-6)
+        np.testing.assert_allclose(ll.board_to_robot(fit, board), robot, atol=1e-6)
+
+    def test_fit_detects_mirror_with_three_points(self):
+        robot = np.array([[370.0, 0.0], [250.0, 120.0], [300.0, -80.0], [200.0, 10.0]])
+        board = robot * np.array([1.0, -1.0]) + np.array([10.0, 5.0])
+        fit = ll.fit_board_to_robot(board, robot)
+        self.assertTrue(fit["mirrored"])
+        self.assertLess(fit["rms_mm"], 1e-6)
+
+    def test_two_samples_warn_and_identical_samples_fail(self):
+        fit = ll.fit_board_to_robot([[0, 0], [100, 0]], [[370, 0], [270, 0]])
+        self.assertTrue(fit["warnings"])
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.fit_board_to_robot([[5, 5], [5, 5]], [[370, 0], [250, 90]])
+
+    def test_inconsistent_samples_warn(self):
+        fit = ll.fit_board_to_robot([[0, 0], [100, 0], [0, 100]], [[370, 0], [100, 0], [300, 300]])
+        self.assertTrue(any("disagree" in w for w in fit["warnings"]))
+
+    def test_single_sample_with_angle(self):
+        fit = ll.transform_from_home_and_angle([100.0, 50.0], [370.0, 0.0], 90.0)
+        # robot +X points along board +Y, so a point 10 mm further up board is 10 mm further in X
+        np.testing.assert_allclose(ll.board_to_robot(fit, [[100.0, 60.0]])[0], [380.0, 0.0], atol=1e-9)
+
+    def test_reachability(self):
+        self.assertTrue(ll.is_reachable(370, 0))
+        self.assertFalse(ll.is_reachable(371, 0))
+        self.assertFalse(ll.is_reachable(50, 0))
+
+
+class MeasureTests(unittest.TestCase):
+    def setUp(self):
+        self.layout = ll.reference_layout_mm(REF)
+        self.frame = scene((600, 500))
+        base = np.array([0.0, 0.0])
+        self.calibration = ll.build_calibration(
+            {"R": np.eye(2), "t": base, "rms_mm": 0.0, "mirrored": False, "warnings": []},
+            [], ll.DEFAULT_ROBOT_MARKER_ID, ll.DEFAULT_L1, ll.DEFAULT_L2)
+
+    def test_pieces_use_class_directly_and_box_centre(self):
+        yolo = FakeYolo([((400, 700), 11), ((800, 300), 4)])
+        result = ll.measure(self.frame, self.layout, self.calibration, yolo, config.PIECE_DETECTION_CLASS_NAMES)
+        labels = {p["label"] for p in result["pieces"]}
+        self.assertEqual(labels, {"R_K", "B_K"})
+        red = next(p for p in result["pieces"] if p["label"] == "R_K")
+        np.testing.assert_allclose(red["board_mm"], ref_px_to_board_mm(400, 700), atol=1.0)
+        self.assertEqual(red["robot_mm"], red["board_mm"])  # identity calibration
+        self.assertIsNotNone(result["robot_marker"])
+        np.testing.assert_allclose(result["robot_marker"]["board_mm"], ref_px_to_board_mm(600, 500), atol=1.0)
+
+    def test_uncalibrated_returns_board_mm_only(self):
+        result = ll.measure(self.frame, self.layout, None, FakeYolo([((400, 700), 0)]),
+                            config.PIECE_DETECTION_CLASS_NAMES)
+        self.assertFalse(result["calibrated"])
+        self.assertIsNone(result["pieces"][0]["robot_mm"])
+
+    def test_missing_robot_marker_is_a_warning(self):
+        result = ll.measure(scene(), self.layout, None, None, ())
+        self.assertIsNone(result["robot_marker"])
+        self.assertTrue(result["warnings"])
+
+
+class CalibrationFileTests(unittest.TestCase):
+    def test_round_trip_and_bad_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cal.json"
+            self.assertIsNone(ll.load_calibration(path))
+            cal = ll.build_calibration({"R": np.eye(2), "t": [1.0, 2.0], "rms_mm": None,
+                                        "mirrored": False, "warnings": []}, [], 10, 225.0, 145.0)
+            ll.save_calibration(cal, path)
+            self.assertEqual(ll.load_calibration(path)["t"], [1.0, 2.0])
+            path.write_text("{not json")
+            with self.assertRaises(ll.LiveLocatorError):
+                ll.load_calibration(path)
+            path.write_text(json.dumps({"R": [[1, 0], [0, 1]]}))
+            with self.assertRaises(ll.LiveLocatorError):
+                ll.load_calibration(path)
+
+
+class EndpointTests(unittest.TestCase):
+    def test_no_frame_is_409_and_game_state_untouched(self):
+        saved = global_data.original_frame
+        global_data.original_frame = None
+        try:
+            with self.assertRaises(HTTPException) as caught:
+                robot_position.live_positions()
+            self.assertEqual(caught.exception.status_code, 409)
+        finally:
+            global_data.original_frame = saved
+
+    def test_endpoint_runs_measure_on_a_copy(self):
+        saved = global_data.original_frame
+        global_data.original_frame = scene((600, 500))
+        fake = FakeYolo([((400, 700), 11)])
+        try:
+            with patch.object(robot_position, "_resources",
+                              return_value=(ll.reference_layout_mm(REF), fake)), \
+                 patch.object(ll, "load_calibration", return_value=None):
+                result = robot_position.live_positions()
+            self.assertEqual(result["pieces"][0]["label"], "R_K")
+        finally:
+            global_data.original_frame = saved
+
+    def test_busy_returns_429(self):
+        saved = global_data.original_frame
+        global_data.original_frame = scene()
+        robot_position._lock.acquire()
+        try:
+            with self.assertRaises(HTTPException) as caught:
+                robot_position.live_positions()
+            self.assertEqual(caught.exception.status_code, 429)
+        finally:
+            robot_position._lock.release()
+            global_data.original_frame = saved
+
+
+if __name__ == "__main__":
+    unittest.main()
