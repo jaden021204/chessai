@@ -103,6 +103,27 @@ Change the port if necessary. The helper uses `arduino:avr:uno` by default;
 check that this matches your board. No firmware version can be detected through
 the original protocol and there is no automatic flash option.
 
+## Homing fails: check the limit switches
+
+`ERR HOME J1 release timeout` means the firmware still read the J1 switch as
+pressed after backing off 500 steps. `SWITCH_TEST` shows the switch levels
+without moving anything. Close other programs using the port, then (from the
+`chessai` folder; replace the port with yours, see `ls /dev/ttyACM*`):
+
+```bash
+arduino-cli compile --fqbn arduino:avr:uno robot/SWITCH_TEST
+arduino-cli upload -p /dev/ttyACM0 --fqbn arduino:avr:uno robot/SWITCH_TEST
+python -m serial.tools.miniterm /dev/ttyACM0 115200    # Ctrl+] to quit
+```
+
+A healthy normally-closed switch reads `released` when untouched and `PRESSED`
+when held. Afterwards, restore the robot firmware:
+
+```bash
+arduino-cli compile --fqbn arduino:avr:uno robot/SCARA_GRBL_TEST_V01
+arduino-cli upload -p /dev/ttyACM0 --fqbn arduino:avr:uno robot/SCARA_GRBL_TEST_V01
+```
+
 ## Geometry checks
 
 The original mapping is preserved: row increases X and column increases Y.
