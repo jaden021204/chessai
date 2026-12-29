@@ -115,46 +115,52 @@ Verify the board position and home pose before attempting physical moves.
 
 ## Live-camera position measurement (`live_position.py`)
 
-`live_position.py` is a standalone helper. It is **not** imported by ChessAI's
-game loop and does not change the ARUCO alignment or the 10x9 board detection.
-It uses the **raw** camera view, the board's four 25.2 mm ARUCO markers (IDs
-0-3, same dictionary as the game) as the ruler, and one extra marker (default
-ID 10, same size) stuck on the gripper/end effector. It reuses `L1`, `L2` from
-`robot_controller.py`. Pieces are located from the centre of the YOLO box on
-the raw frame, using the detected class as-is (no colour guessing).
+A standalone helper. It is **not** imported by ChessAI's game loop. It reads the
+**raw** camera view, uses the board's 25.2 mm ARUCO markers (IDs 0-3) as the
+ruler, and turns each YOLO box centre into robot millimetres.
 
-By default it downloads one snapshot from the running ChessAI
-(`/api/vision/original_snapshot`), so the camera is not opened twice. Use
-`--image file.jpg` for a saved image, or `--camera N` only while ChessAI is
-stopped. Run from the `chessai` folder with the virtual environment active:
+**Setup.** The camera is on robot link 1. Stick marker ID 10 on a stiff arm
+sticking out from the end effector so the camera can see it. It must not turn or
+bend relative to link 2. It does not need to be visible at home. Whether the
+camera sees it depends on J2 only; J1 changes which part of the board is seen.
 
 ```bash
-# 1. Robot parked at home (J1=0, J2=0), gripper marker visible to the camera
-python robot/live_position.py sample --home
-# 2. A second known pose, e.g. J1=30, J2=40 degrees (a third pose also checks for a mirror)
-python robot/live_position.py sample --j1 30 --j2 40
-# 3. Fit and save robot/live_calibration.json
-python robot/live_position.py fit
-# 4. Measure the robot marker and every piece (add --annotate out.jpg, --json)
-python robot/live_position.py measure
+# Terminal A: ChessAI running (it provides the camera snapshot).
+# Terminal B: python robot/robot_controller.py --port /dev/ttyACM0   (your port)
+#             then: home, then: move 0 500 0      (J1 J2 Z in steps; keep Z at 0)
+# Terminal C, once the arm has stopped:
+python robot/live_position.py sample --steps 0 500
 ```
 
-`sample --home` prints the marker's position in the board frame and its
-distance to each board marker. One pose cannot give the rotation; `fit` needs a
-second pose, or one pose plus `--x-axis-deg` (the direction of robot +X in the
-board frame). `fit` warns when samples disagree by more than 5 mm and refuses to
-save above 15 mm unless `--force` is given. `clear` deletes the samples.
-`robot/live_samples.json` and `robot/live_calibration.json` are git-ignored.
+Repeat for 5 poses (minimum 3) where the camera sees marker 10 and at least 2
+(better 3+) board markers. Make the J2 values clearly different (20 degrees,
+about 180 steps, or more) and vary J1 too. Check each move cannot hit anything.
+Then, with your own ruler measurements:
 
-The Android app shows the same result under **Debug View -> menu -> Robot
-Positions** (`GET /api/robot/live_positions`). It runs only when you tap
-**Measure now**; it loads a second NCNN model (2 threads) on first use, so
-expect a short slowdown of the live game during that one measurement.
+```bash
+python robot/live_position.py fit --camera-height-mm 400 --marker-height-mm 60 \
+    --piece-height-mm 15 --marker-offset-mm 30 45
+python robot/live_position.py measure --annotate measured.jpg
+```
 
-**Limits (not verified on real hardware):** the lens is not calibrated, and all
-points are treated as lying on the marker plane. Pieces and a marker above the
-board shift sideways when the camera is not directly overhead, so mount the
-gripper marker at roughly piece-centre height and check the accuracy yourself.
-The home pose J1=0 / J2=0 is assumed to point along +X; the sample distances
-and the reported fit error show whether that holds. Positions are not sent to
-the robot automatically.
+- `--camera-height-mm`: lens to board surface. `--marker-height-mm` and
+  `--piece-height-mm`: marker and piece top above the board. These correct the
+  sideways shift of raised objects. Example values only.
+- `--marker-offset-mm DX DY` (optional): gripper centre to marker centre. DX is
+  outward along link 2, DY is to its left seen from above. Without it, `fit`
+  solves the offset but assumes J2=0 means a perfectly straight arm. With it,
+  `fit` also reports how far off J2 zero is. `robot_controller.py` does **not**
+  correct that error yet.
+- `fit` warns above 5 mm error and refuses to save above 15 mm (unless `--force`).
+  `clear` deletes samples. Recalibrate if the board, camera or marker moves.
+
+Pieces do not need marker 10: once calibrated, `measure` only needs board
+markers. When marker 10 is visible it also reports the gripper position with the
+displacement removed. Only pieces inside the current view are reported.
+
+The Android app shows the result under **Debug View -> menu -> Robot Positions**
+(**Measure now** only; it loads a second NCNN model on first use).
+
+**Limits (not verified on real hardware):** the lens is not calibrated, the
+camera is assumed to look straight down, and Z is assumed to stay at 0.
+Positions are not sent to the robot automatically.

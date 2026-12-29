@@ -53,6 +53,24 @@ class FakeYolo:
         return np.array(boxes), np.array(scores), np.array(classes)
 
 
+BASE = np.array([40.0, -360.0])  # robot base in board mm
+TRUE_R = ll.rotation(25.0)
+OFFSET = np.array([30.0, 45.0])  # gripper -> marker, link 2 frame
+POSES = [(10, 40), (-20, 90), (35, 120), (60, 60), (0, 75)]
+
+
+def arm_samples(poses=POSES, j2_error=0.0, mirror=False):
+    flip = np.diag([1.0, -1.0]) if mirror else np.eye(2)
+    rot = TRUE_R @ flip
+    samples = []
+    for j1, j2 in poses:
+        link2 = ll.rotation(j1 + j2 + j2_error)
+        marker = 225.0 * ll.rotation(j1)[:, 0] + link2 @ (np.array([145.0, 0.0]) + OFFSET)
+        samples.append({"j1_deg": j1, "j2_deg": j2, "board_mm": np.linalg.solve(rot, marker) + BASE,
+                        "nadir_mm": [0.0, 0.0], "axis_board": np.linalg.solve(rot, link2[:, 0])})
+    return samples
+
+
 class LayoutAndPlaneTests(unittest.TestCase):
     def test_layout_uses_marker_size_for_scale(self):
         layout = ll.reference_layout_mm(REF)
@@ -93,39 +111,40 @@ class RobotMathTests(unittest.TestCase):
         self.assertAlmostEqual(x, 250.0, delta=1.0)
         self.assertAlmostEqual(y, 90.0, delta=1.0)
 
-    def test_fit_recovers_known_rotation_and_base(self):
-        angle = math.radians(25)
-        rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
-        base = np.array([40.0, -60.0])  # robot base in board frame
-        robot = np.array([[370.0, 0.0], [250.0, 120.0], [300.0, -80.0]])
-        board = robot @ rot.T + base
-        fit = ll.fit_board_to_robot(board, robot)
+    def test_fit_solves_displaced_marker_and_base(self):
+        fit = ll.fit_arm_calibration(arm_samples())
         self.assertLess(fit["rms_mm"], 1e-6)
         self.assertFalse(fit["mirrored"])
-        np.testing.assert_allclose(ll.robot_base_in_board(fit), base, atol=1e-6)
-        np.testing.assert_allclose(ll.board_to_robot(fit, board), robot, atol=1e-6)
+        np.testing.assert_allclose(fit["marker_offset_mm"], OFFSET, atol=1e-6)
+        np.testing.assert_allclose(ll.robot_base_in_board(fit), BASE, atol=1e-6)
 
-    def test_fit_detects_mirror_with_three_points(self):
-        robot = np.array([[370.0, 0.0], [250.0, 120.0], [300.0, -80.0], [200.0, 10.0]])
-        board = robot * np.array([1.0, -1.0]) + np.array([10.0, 5.0])
-        fit = ll.fit_board_to_robot(board, robot)
+    def test_fit_finds_j2_zero_error_with_ruler_offset(self):
+        fit = ll.fit_arm_calibration(arm_samples(j2_error=12.0), marker_offset_mm=OFFSET)
+        self.assertAlmostEqual(fit["j2_zero_error_deg"], 12.0, places=5)
+        np.testing.assert_allclose(ll.robot_base_in_board(fit), BASE, atol=1e-6)
+        self.assertTrue(any("straight arm" in w for w in fit["warnings"]))
+
+    def test_fit_handles_mirror(self):
+        fit = ll.fit_arm_calibration(arm_samples(mirror=True))
         self.assertTrue(fit["mirrored"])
         self.assertLess(fit["rms_mm"], 1e-6)
 
-    def test_two_samples_warn_and_identical_samples_fail(self):
-        fit = ll.fit_board_to_robot([[0, 0], [100, 0]], [[370, 0], [270, 0]])
-        self.assertTrue(fit["warnings"])
+    def test_fit_needs_three_different_poses(self):
         with self.assertRaises(ll.LiveLocatorError):
-            ll.fit_board_to_robot([[5, 5], [5, 5]], [[370, 0], [250, 90]])
+            ll.fit_arm_calibration(arm_samples()[:2])
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.fit_arm_calibration(arm_samples(poses=[(0, 30), (20, 30), (40, 30), (60, 30)]))
 
-    def test_inconsistent_samples_warn(self):
-        fit = ll.fit_board_to_robot([[0, 0], [100, 0], [0, 100]], [[370, 0], [100, 0], [300, 300]])
-        self.assertTrue(any("disagree" in w for w in fit["warnings"]))
+    def test_wrong_angles_warn(self):
+        samples = arm_samples()
+        samples[0]["j1_deg"] += 15
+        self.assertTrue(any("disagree" in w for w in ll.fit_arm_calibration(samples)["warnings"]))
 
-    def test_single_sample_with_angle(self):
-        fit = ll.transform_from_home_and_angle([100.0, 50.0], [370.0, 0.0], 90.0)
-        # robot +X points along board +Y, so a point 10 mm further up board is 10 mm further in X
-        np.testing.assert_allclose(ll.board_to_robot(fit, [[100.0, 60.0]])[0], [380.0, 0.0], atol=1e-9)
+    def test_height_correction(self):
+        np.testing.assert_allclose(ll.correct_height([110, 0], [10, 0], 40, 400), [100, 0])
+        np.testing.assert_allclose(ll.correct_height([110, 0], [10, 0], None, 400), [110, 0])
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.correct_height([1, 1], [0, 0], 500, 400)
 
     def test_reachability(self):
         self.assertTrue(ll.is_reachable(370, 0))
@@ -137,9 +156,9 @@ class MeasureTests(unittest.TestCase):
     def setUp(self):
         self.layout = ll.reference_layout_mm(REF)
         self.frame = scene((600, 500))
-        base = np.array([0.0, 0.0])
         self.calibration = ll.build_calibration(
-            {"R": np.eye(2), "t": base, "rms_mm": 0.0, "mirrored": False, "warnings": []},
+            {"R": np.eye(2), "t": [0.0, 0.0], "rms_mm": 0.0, "mirrored": False, "warnings": [],
+             "marker_from_tip": [30.0, 0.0]},
             [], ll.DEFAULT_ROBOT_MARKER_ID, ll.DEFAULT_L1, ll.DEFAULT_L2)
 
     def test_pieces_use_class_directly_and_box_centre(self):
@@ -152,6 +171,9 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(red["robot_mm"], red["board_mm"])  # identity calibration
         self.assertIsNotNone(result["robot_marker"])
         np.testing.assert_allclose(result["robot_marker"]["board_mm"], ref_px_to_board_mm(600, 500), atol=1.0)
+        # The marker's top edge points along +x here, so the gripper is 30 mm behind it.
+        expected = np.array(ref_px_to_board_mm(600, 500)) - [30.0, 0.0]
+        np.testing.assert_allclose(result["gripper"]["robot_mm"], expected, atol=1.0)
 
     def test_uncalibrated_returns_board_mm_only(self):
         result = ll.measure(self.frame, self.layout, None, FakeYolo([((400, 700), 0)]),
@@ -170,8 +192,8 @@ class CalibrationFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "cal.json"
             self.assertIsNone(ll.load_calibration(path))
-            cal = ll.build_calibration({"R": np.eye(2), "t": [1.0, 2.0], "rms_mm": None,
-                                        "mirrored": False, "warnings": []}, [], 10, 225.0, 145.0)
+            cal = ll.build_calibration({"R": np.eye(2), "t": [1.0, 2.0], "marker_from_tip": [0, 0]},
+                                       [], 10, 225.0, 145.0)
             ll.save_calibration(cal, path)
             self.assertEqual(ll.load_calibration(path)["t"], [1.0, 2.0])
             path.write_text("{not json")

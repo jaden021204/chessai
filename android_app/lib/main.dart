@@ -771,6 +771,7 @@ class _HomeState extends State<Home> {
     final result = robotResult;
     final plane = result?['plane'] as Map<String, dynamic>?;
     final marker = result?['robot_marker'] as Map<String, dynamic>?;
+    final gripper = result?['gripper'] as Map<String, dynamic>?;
     final pieces = (result?['pieces'] as List?) ?? const [];
     final warnings = (result?['warnings'] as List?) ?? const [];
     const style = TextStyle(color: cream);
@@ -809,9 +810,11 @@ class _HomeState extends State<Home> {
                   Text(marker == null
                       ? 'Robot marker not visible'
                       : 'Robot marker: board ${formatMm(marker['board_mm'])}, '
-                          'robot ${formatMm(marker['robot_mm'])}, '
-                          'from base ${marker['distance_from_base_mm'] ?? 'n/a'} mm',
+                          'robot ${formatMm(marker['robot_mm'])}',
                       style: style),
+                  if (gripper != null)
+                    Text('Gripper: robot ${formatMm(gripper['robot_mm'])}, '
+                        'from base ${gripper['distance_from_base_mm']} mm', style: style),
                   for (final warning in warnings) Text('Warning: $warning', style: style),
                   const Divider(color: cream),
                   Text('${pieces.length} pieces', style: style),

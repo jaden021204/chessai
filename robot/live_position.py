@@ -4,19 +4,21 @@
 It never touches the game loop. By default it downloads ONE snapshot from a running
 ChessAI (/api/vision/original_snapshot), so the camera is not opened twice.
 
+The gripper marker sticks out from the end effector; its displacement is solved by
+'fit', so the home pose does not need to be visible.
+
 Typical use (run from the chessai folder, virtual environment active):
 
-  # 1. Park the robot at home (J1=0, J2=0) with the gripper marker in view. Record it:
-  python robot/live_position.py sample --home
-  # 2. Move the robot to a second known pose (e.g. J1=30, J2=40 degrees) and record it:
-  python robot/live_position.py sample --j1 30 --j2 40
-  # 3. Compute and save the camera-to-robot calibration:
-  python robot/live_position.py fit
-  # 4. Measure piece positions (YOLO on the raw frame):
+  # 1. Move the arm (robot_controller.py: home, then 'move J1 J2 0') to a pose where the
+  #    camera sees marker 10 and at least 2 board markers. Record the same J1 J2 steps:
+  python robot/live_position.py sample --steps 0 500
+  # 2. Repeat for at least 3 (better 5) poses with clearly different J2 and J1.
+  python robot/live_position.py fit --camera-height-mm 400 --marker-height-mm 60 --piece-height-mm 15
+  # 3. Measure piece positions (YOLO on the raw frame):
   python robot/live_position.py measure
 
-Nothing here has been verified on real hardware. Positions assume a flat board plane
-and an uncalibrated lens, so pieces/markers above the plane can be a few mm off.
+The heights above are examples: measure your own with a ruler, from the board surface.
+Nothing here has been verified on real hardware.
 """
 import argparse
 import json
@@ -69,79 +71,65 @@ def grab_frame(args):
     return frame
 
 
-def robot_marker_board_xy(frame, layout, marker_id):
-    markers = ll.detect_markers(frame)
-    H, plane = ll.fit_board_homography(markers, layout)
-    if marker_id not in markers:
-        raise ll.LiveLocatorError(
-            f"Robot marker {marker_id} not visible (saw {sorted(markers)}). "
-            "Stick the marker on the gripper where the camera can see it.")
-    return ll.marker_center_board_mm(H, markers[marker_id]), H, markers, plane
-
-
 def load_samples():
-    return json.loads(SAMPLES_PATH.read_text()) if SAMPLES_PATH.is_file() else []
+    samples = json.loads(SAMPLES_PATH.read_text()) if SAMPLES_PATH.is_file() else []
+    if any("axis_board" not in s for s in samples):
+        raise ll.LiveLocatorError("Old samples found. Run 'clear' and record them again.")
+    return samples
 
 
 def cmd_sample(args):
+    if args.steps:
+        j1, j2 = args.steps[0] / rc.STEPS_PER_DEG_J1, args.steps[1] / rc.STEPS_PER_DEG_J2
+    elif args.j1 is not None and args.j2 is not None:
+        j1, j2 = args.j1, args.j2
+    else:
+        raise ll.LiveLocatorError("Give --steps J1 J2 (as sent with MOVE), or --j1 and --j2 in degrees.")
+    samples = load_samples()
     frame = grab_frame(args)
     layout = ll.load_reference_layout(args.marker_mm)
-    board_xy, H, markers, plane = robot_marker_board_xy(frame, layout, args.robot_marker_id)
-    if args.home:
-        j1, j2, label = 0.0, 0.0, "home"
-    elif args.robot_xy:
-        j1 = j2 = None
-        label = args.label or "xy"
-    elif args.j1 is not None and args.j2 is not None:
-        j1, j2, label = args.j1, args.j2, args.label or f"j1={args.j1},j2={args.j2}"
-    else:
-        raise ll.LiveLocatorError("Give --home, or --j1 and --j2 (degrees), or --robot-xy X Y.")
-    robot_xy = list(args.robot_xy) if args.robot_xy else list(ll.forward_kinematics(j1, j2, rc.L1, rc.L2))
-    samples = load_samples()
-    samples.append({"label": label, "j1_deg": j1, "j2_deg": j2,
-                    "board_mm": [float(board_xy[0]), float(board_xy[1])], "robot_mm": robot_xy})
+    markers = ll.detect_markers(frame)
+    H, plane = ll.fit_board_homography(markers, layout)
+    marker_id = args.robot_marker_id
+    if marker_id not in markers:
+        raise ll.LiveLocatorError(
+            f"Robot marker {marker_id} not visible (saw {sorted(markers)}). Try another J2 angle.")
+    board_xy = ll.marker_center_board_mm(H, markers[marker_id])
+    samples.append({"label": args.label or f"j1={j1:.1f},j2={j2:.1f}", "j1_deg": j1, "j2_deg": j2,
+                    "board_mm": [float(v) for v in board_xy],
+                    "nadir_mm": [float(v) for v in ll.nadir_board_mm(H, frame.shape)],
+                    "axis_board": [float(v) for v in ll.marker_axis_board(H, markers[marker_id])]})
     SAMPLES_PATH.write_text(json.dumps(samples, indent=2))
-    print(f"Sample '{label}' saved ({len(samples)} total).")
+    print(f"Sample {len(samples)} saved (J1={j1:.1f}, J2={j2:.1f} degrees).")
     print(f"  marker in board frame: x={board_xy[0]:.1f} mm, y={board_xy[1]:.1f} mm")
-    print(f"  expected robot position: x={robot_xy[0]:.1f} mm, y={robot_xy[1]:.1f} mm "
-          f"(distance from base {np.hypot(*robot_xy):.1f} mm)")
-    print(f"  plane fit error {plane['rms_mm']:.2f} mm, measured marker side "
-          f"{plane['mean_marker_side_mm']:.2f} mm (should be {args.marker_mm})")
-    for marker_id in ll.BOARD_MARKER_IDS:
-        if marker_id in layout:
-            centre = layout[marker_id].mean(axis=0)
-            print(f"  distance to board marker {marker_id}: {np.hypot(*(board_xy - centre)):.1f} mm")
+    print(f"  plane fit error {plane['rms_mm']:.2f} mm using board markers {plane['markers_used']}")
 
 
 def cmd_fit(args):
     samples = load_samples()
-    if not samples:
-        raise ll.LiveLocatorError("No samples yet. Run 'sample --home' first.")
-    board = [s["board_mm"] for s in samples]
-    robot = [s["robot_mm"] for s in samples]
-    if len(samples) == 1:
-        if args.x_axis_deg is None:
-            raise ll.LiveLocatorError(
-                "One sample is not enough to find the rotation. Add a second pose with "
-                "'sample --j1 .. --j2 ..' or pass --x-axis-deg (direction of robot +X in the board frame).")
-        transform = ll.transform_from_home_and_angle(board[0], robot[0], args.x_axis_deg)
-    else:
-        transform = ll.fit_board_to_robot(board, robot)
-    if transform["rms_mm"] is not None and transform["rms_mm"] > ll.FIT_REFUSE_MM and not args.force:
+    heights = (args.camera_height_mm, args.marker_height_mm, args.piece_height_mm)
+    if any(h is not None for h in heights) and args.camera_height_mm is None:
+        raise ll.LiveLocatorError("--camera-height-mm is needed to use the other heights.")
+    fit = ll.fit_arm_calibration(samples, rc.L1, rc.L2, args.marker_offset_mm,
+                                 args.camera_height_mm, args.marker_height_mm)
+    if fit["rms_mm"] > ll.FIT_REFUSE_MM and not args.force:
+        for warning in fit["warnings"]:
+            print(f"  WARNING: {warning}")
         raise ll.LiveLocatorError(
-            f"Samples disagree by {transform['rms_mm']:.1f} mm RMS, so nothing was saved. Check the poses "
+            f"Poses disagree by {fit['rms_mm']:.1f} mm RMS, so nothing was saved. Check them "
             "(run 'clear' and redo them) or add --force to save anyway.")
-    calibration = ll.build_calibration(transform, samples, args.robot_marker_id, rc.L1, rc.L2, args.marker_mm)
+    calibration = ll.build_calibration(fit, samples, args.robot_marker_id, rc.L1, rc.L2, args.marker_mm,
+                                       args.camera_height_mm, args.marker_height_mm, args.piece_height_mm)
     path = ll.save_calibration(calibration, args.calibration)
     base = ll.robot_base_in_board(calibration)
     print(f"Calibration saved to {path}")
     print(f"  robot base in board frame: x={base[0]:.1f} mm, y={base[1]:.1f} mm")
-    print(f"  fit error (RMS): {transform['rms_mm'] if transform['rms_mm'] is None else round(transform['rms_mm'], 2)} mm")
-    for warning in transform["warnings"]:
+    print(f"  fit error (RMS): {fit['rms_mm']:.2f} mm")
+    print(f"  marker offset from gripper (dx, dy): {np.round(fit['marker_offset_mm'], 1).tolist()} mm")
+    if args.camera_height_mm is None:
+        print("  WARNING: no heights given, so height parallax is NOT corrected.")
+    for warning in fit["warnings"]:
         print(f"  WARNING: {warning}")
-    for sample, predicted in zip(samples, ll.board_to_robot(calibration, board)):
-        print(f"  {sample['label']}: expected {np.round(sample['robot_mm'], 1).tolist()}, "
-              f"camera says {np.round(predicted, 1).tolist()}")
 
 
 def annotate(frame, result):
@@ -183,8 +171,11 @@ def cmd_measure(args):
         print("NOT calibrated: robot coordinates unavailable (run 'sample' then 'fit').")
     marker = result["robot_marker"]
     if marker:
-        print(f"Robot marker {marker['id']}: board {marker['board_mm']} mm, robot {marker['robot_mm']} mm, "
-              f"distance from base {marker.get('distance_from_base_mm')} mm")
+        print(f"Robot marker {marker['id']}: board {marker['board_mm']} mm, robot {marker['robot_mm']} mm")
+    gripper = result["gripper"]
+    if gripper:
+        print(f"Gripper (marker offset removed): robot {gripper['robot_mm']} mm, "
+              f"distance from base {gripper['distance_from_base_mm']} mm")
     for warning in result["warnings"]:
         print(f"WARNING: {warning}")
     print(f"{len(result['pieces'])} pieces:")
@@ -207,16 +198,19 @@ def build_parser():
     parser.add_argument("--robot-marker-id", type=int, default=ll.DEFAULT_ROBOT_MARKER_ID)
     parser.add_argument("--calibration", help="calibration file (default robot/live_calibration.json)")
     sub = parser.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("sample", help="record the robot marker at a known pose")
-    s.add_argument("--home", action="store_true", help="robot is at J1=0, J2=0")
+    s = sub.add_parser("sample", help="record the gripper marker at a known pose")
+    s.add_argument("--steps", type=float, nargs=2, metavar=("J1", "J2"), help="joint steps, as sent with MOVE")
     s.add_argument("--j1", type=float, help="J1 angle in degrees")
     s.add_argument("--j2", type=float, help="J2 angle in degrees")
-    s.add_argument("--robot-xy", type=float, nargs=2, metavar=("X", "Y"), help="known tip position in mm")
     s.add_argument("--label")
     s.set_defaults(func=cmd_sample)
     f = sub.add_parser("fit", help="compute the camera-to-robot calibration from the samples")
-    f.add_argument("--x-axis-deg", type=float, help="with one sample: direction of robot +X in the board frame")
-    f.add_argument("--force", action="store_true", help="save even if the samples disagree badly")
+    f.add_argument("--marker-offset-mm", type=float, nargs=2, metavar=("DX", "DY"),
+                   help="ruler offset gripper->marker: DX outward along link 2, DY to its left")
+    f.add_argument("--camera-height-mm", type=float, help="lens above the board surface")
+    f.add_argument("--marker-height-mm", type=float, help="gripper marker above the board (at Z up)")
+    f.add_argument("--piece-height-mm", type=float, help="top of a piece above the board")
+    f.add_argument("--force", action="store_true", help="save even if the poses disagree badly")
     f.set_defaults(func=cmd_fit)
     c = sub.add_parser("clear", help="delete the recorded samples")
     c.set_defaults(func=lambda a: SAMPLES_PATH.unlink(missing_ok=True) or print("Samples cleared."))

@@ -151,8 +151,10 @@ technology, identifying whether it is directly used or background reading.
     `cv2.aruco.ArucoDetector` with `DICT_4X4_250` in `chessai/vision/live_locator.py`.
 28. **OpenCV `findHomography`** — https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html.
     Raw-pixel to board-plane (mm) mapping from the 25.2 mm markers.
-29. **Kabsch / orthogonal Procrustes fit (SVD)** — https://en.wikipedia.org/wiki/Kabsch_algorithm.
-    Board-to-robot rigid transform in `live_locator.fit_board_to_robot`.
+29. **Linear least squares (`numpy.linalg.lstsq`)** —
+    https://numpy.org/doc/stable/reference/generated/numpy.linalg.lstsq.html.
+    Solves the board-to-robot transform and displaced marker in
+    `live_locator.fit_arm_calibration`.
 30. **Two-link planar arm forward kinematics** — standard trigonometry;
     matches the inverse kinematics already in `robot/robot_controller.py`.
 
