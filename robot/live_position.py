@@ -41,6 +41,8 @@ from chessai.vision import live_locator as ll  # noqa: E402
 
 DEFAULT_URL = "http://127.0.0.1:5678/api/vision/original_snapshot"
 SAMPLES_PATH = HERE / "live_samples.json"
+TOUCH_PATH = HERE / "live_touch.json"
+PENDING_PATH = HERE / "live_pending.json"
 
 
 def open_camera(index):
@@ -137,6 +139,59 @@ def cmd_fit(args):
     print(f"  marker offset from gripper (dx, dy): {np.round(fit['marker_offset_mm'], 1).tolist()} mm")
     if args.camera_height_mm is None:
         print("  WARNING: no heights given, so height parallax is NOT corrected.")
+    for warning in fit["warnings"]:
+        print(f"  WARNING: {warning}")
+
+
+def load_json(path, default):
+    return json.loads(path.read_text()) if path.is_file() else default
+
+
+def cmd_see(args):
+    """Remember where the camera sees ONE piece; 'touch' then pairs it with the joint steps."""
+    frame = grab_frame(args)
+    layout = ll.load_reference_layout(args.marker_mm)
+    yolo = ll.make_yolo(num_threads=4)
+    try:
+        result = ll.measure(frame, layout, None, yolo, rc_class_names(), robot_marker_id=args.robot_marker_id)
+    finally:
+        yolo.close()
+    if len(result["pieces"]) != 1:
+        raise ll.LiveLocatorError(f"Need exactly 1 piece in view, found {len(result['pieces'])}. Nothing saved.")
+    piece = result["pieces"][0]
+    H, _ = ll.fit_board_homography(ll.detect_markers(frame), layout)
+    PENDING_PATH.write_text(json.dumps({"board_mm": piece["board_mm"],
+                                        "nadir_mm": [float(v) for v in ll.nadir_board_mm(H, frame.shape)]}))
+    print(f"Saw {piece['label']} at board {piece['board_mm']}. Do NOT move the piece.")
+    print("Jog the gripper centre onto it, then run: touch --steps J1 J2")
+
+
+def cmd_touch(args):
+    pending = load_json(PENDING_PATH, None)
+    if pending is None:
+        raise ll.LiveLocatorError("Run 'see' first.")
+    points = load_json(TOUCH_PATH, [])
+    points.append(dict(pending, j1_deg=args.steps[0] / rc.STEPS_PER_DEG_J1,
+                       j2_deg=args.steps[1] / rc.STEPS_PER_DEG_J2))
+    TOUCH_PATH.write_text(json.dumps(points, indent=2))
+    PENDING_PATH.unlink()
+    print(f"Touch point {len(points)} saved.")
+
+
+def cmd_fit_touch(args):
+    if args.piece_height_mm is not None and args.camera_height_mm is None:
+        raise ll.LiveLocatorError("--camera-height-mm is needed to use --piece-height-mm.")
+    points = load_json(TOUCH_PATH, [])
+    fit = ll.fit_touch_calibration(points, rc.L1, rc.L2, args.camera_height_mm, args.piece_height_mm)
+    if fit["rms_mm"] > ll.FIT_REFUSE_MM and not args.force:
+        raise ll.LiveLocatorError(
+            f"Points disagree by {fit['rms_mm']:.1f} mm RMS, so nothing was saved. See robot/README.md.")
+    calibration = ll.build_calibration(fit, points, args.robot_marker_id, rc.L1, rc.L2, args.marker_mm,
+                                       args.camera_height_mm, None, args.piece_height_mm)
+    path = ll.save_calibration(calibration, args.calibration)
+    print(f"Calibration saved to {path}")
+    print(f"  fit error (RMS): {fit['rms_mm']:.2f} mm")
+    print(f"  J2 angle at 0 steps: {fit['joints']['j2_zero_deg']:.1f} degrees, direction {fit['joints']['j2_sign']:+d}")
     for warning in fit["warnings"]:
         print(f"  WARNING: {warning}")
 
@@ -287,12 +342,17 @@ def cmd_measure(args):
     frame = grab_frame(args)
     layout = ll.load_reference_layout(args.marker_mm)
     calibration = ll.load_calibration(args.calibration)
+    joints = calibration if calibration and calibration.get("joints") else None
     yolo = None if args.no_yolo else ll.make_yolo(num_threads=4)
     try:
         result = ll.measure(frame, layout, calibration, yolo, rc_class_names(), robot_marker_id=args.robot_marker_id)
     finally:
         if yolo is not None:
             yolo.close()
+    for piece in result["pieces"] if joints else []:
+        angles = ll.joint_angles(joints, piece["robot_mm"])
+        if angles:
+            piece["steps"] = [round(angles[0] * rc.STEPS_PER_DEG_J1), round(angles[1] * rc.STEPS_PER_DEG_J2)]
     if args.annotate:
         cv2.imwrite(args.annotate, annotate(frame, result))
     if args.json:
@@ -316,11 +376,19 @@ def cmd_measure(args):
     for piece in result["pieces"]:
         print(f"  {piece['label']} score={piece['score']:.2f} board={piece['board_mm']} "
               f"robot={piece['robot_mm']} reachable={piece['reachable']}")
+        if "steps" in piece:
+            print(f"      to go there: move {piece['steps'][0]} {piece['steps'][1]} 0")
 
 
 def rc_class_names():
     from chessai import config
     return config.PIECE_DETECTION_CLASS_NAMES
+
+
+def cmd_clear(args):
+    for path in (SAMPLES_PATH, TOUCH_PATH, PENDING_PATH):
+        path.unlink(missing_ok=True)
+    print("Samples and touch points cleared.")
 
 
 def build_parser():
@@ -351,8 +419,17 @@ def build_parser():
     w.add_argument("--port", type=int, default=8090, help="web page port for the live feed")
     w.add_argument("--host", default="0.0.0.0", help="use 127.0.0.1 to allow only the Pi itself")
     w.set_defaults(func=cmd_watch)
+    sub.add_parser("see", help="touch method step 1: note where one piece is").set_defaults(func=cmd_see)
+    t = sub.add_parser("touch", help="touch method step 2: gripper is now on that piece")
+    t.add_argument("--steps", type=float, nargs=2, metavar=("J1", "J2"), required=True)
+    t.set_defaults(func=cmd_touch)
+    ft = sub.add_parser("fit-touch", help="touch method step 3: compute the calibration")
+    ft.add_argument("--camera-height-mm", type=float)
+    ft.add_argument("--piece-height-mm", type=float)
+    ft.add_argument("--force", action="store_true")
+    ft.set_defaults(func=cmd_fit_touch)
     c = sub.add_parser("clear", help="delete the recorded samples")
-    c.set_defaults(func=lambda a: SAMPLES_PATH.unlink(missing_ok=True) or print("Samples cleared."))
+    c.set_defaults(func=cmd_clear)
     m = sub.add_parser("measure", help="locate the robot marker and all pieces")
     m.add_argument("--no-yolo", action="store_true")
     m.add_argument("--json", action="store_true")

@@ -204,6 +204,40 @@ class CalibrationFileTests(unittest.TestCase):
                 ll.load_calibration(path)
 
 
+def touch_samples(j2_sign=1, j2_zero=-37.0, mirror=False):
+    rot = ll.rotation(25.0) @ (np.diag([1.0, -1.0]) if mirror else np.eye(2))
+    samples = []
+    for j1, j2 in [(-30, 100), (0, 140), (20, 80), (45, 170), (10, 60), (-15, 125)]:
+        a, b = j1, j2_sign * j2 + j2_zero
+        robot = 225 * ll.rotation(a)[:, 0] + 145 * ll.rotation(a + b)[:, 0]
+        samples.append({"j1_deg": j1, "j2_deg": j2, "nadir_mm": [0.0, 0.0],
+                        "board_mm": np.linalg.solve(rot, robot - np.array([50.0, 20.0]))})
+    return samples
+
+
+class TouchCalibrationTests(unittest.TestCase):
+    def test_solves_j2_zero_direction_and_mirror_and_reverses_to_steps(self):
+        for sign, mirror in ((1, False), (-1, False), (1, True)):
+            samples = touch_samples(sign, mirror=mirror)
+            fit = ll.fit_touch_calibration(samples)
+            self.assertLess(fit["rms_mm"], 0.1)
+            self.assertEqual(fit["joints"]["j2_sign"], sign)
+            self.assertEqual(fit["mirrored"], mirror)
+            self.assertAlmostEqual(fit["joints"]["j2_zero_deg"], -37.0, places=1)
+            cal = ll.build_calibration(fit, [], 10, 225.0, 145.0)
+            for s in samples:
+                target = ll.board_to_robot(cal, s["board_mm"])[0]
+                j1, j2 = ll.joint_angles(cal, target)
+                forearm = sign * j2 + fit["joints"]["j2_zero_deg"]
+                np.testing.assert_allclose(ll.forward_kinematics(j1, forearm), target, atol=0.2)
+
+    def test_needs_enough_spread_points(self):
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.fit_touch_calibration(touch_samples()[:3])
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.fit_touch_calibration(touch_samples()[:1] * 5)
+
+
 class WatchTests(unittest.TestCase):
     def test_marker_status(self):
         import sys

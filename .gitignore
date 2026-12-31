@@ -16,4 +16,6 @@ android_app/build/
 android_app/android/
 android_app/assets/
 robot/live_samples.json
+robot/live_touch.json
+robot/live_pending.json
 robot/live_calibration.json

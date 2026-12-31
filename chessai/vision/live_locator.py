@@ -285,6 +285,86 @@ def robot_base_in_board(calibration):
     return np.linalg.solve(rot, -np.asarray(calibration["t"], dtype=np.float64))
 
 
+# ------------------------------------------------- touch calibration (no gripper marker)
+def _rigid_fit(board, robot, mirror):
+    """Best rotation (optionally mirrored) + shift so that robot ~= R @ board + t."""
+    flip = np.diag([1.0, -1.0]) if mirror else np.eye(2)
+    b = board @ flip
+    bc, rc_ = b.mean(axis=0), robot.mean(axis=0)
+    u, _, vt = np.linalg.svd((b - bc).T @ (robot - rc_))
+    d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
+    rot = (vt.T @ np.diag([1.0, d]) @ u.T) @ flip
+    t = robot.mean(axis=0) - rot @ board.mean(axis=0)
+    rms = float(np.sqrt(np.mean(np.sum((board @ rot.T + t - robot) ** 2, axis=1))))
+    return rot, t, rms
+
+
+def fit_touch_calibration(samples, l1=DEFAULT_L1, l2=DEFAULT_L2, camera_height_mm=None,
+                          piece_height_mm=None):
+    """Board->robot from points where the gripper was jogged onto a piece the camera had seen.
+
+    Each sample: j1_deg, j2_deg, board_mm (uncorrected), nadir_mm. Also solves
+    which way J2 turns and the angle at J2 = 0 steps.
+    """
+    if len(samples) < 4:
+        raise LiveLocatorError(f"Need at least 4 touch points (6 is better), have {len(samples)}.")
+    board = np.array([correct_height(s["board_mm"], s["nadir_mm"], piece_height_mm, camera_height_mm)
+                      for s in samples])
+    j1 = np.radians([s["j1_deg"] for s in samples])
+    j2 = np.radians([s["j2_deg"] for s in samples])
+    if np.ptp(board, axis=0).max() < 80 or np.degrees(np.ptp(j2)) < 10:
+        raise LiveLocatorError("Touch points are too close together. Spread the pieces far apart, "
+                               "both near to and far from the robot base.")
+
+    def solve(sign, zero_deg, mirror):
+        a2 = j1 + sign * j2 + math.radians(zero_deg)
+        robot = np.column_stack([l1 * np.cos(j1) + l2 * np.cos(a2), l1 * np.sin(j1) + l2 * np.sin(a2)])
+        rot, t, rms = _rigid_fit(board, robot, mirror)
+        return rms, sign, zero_deg, mirror, rot, t
+
+    best = min((solve(s, z, m) for s in (1, -1) for z in range(-180, 180) for m in (False, True)),
+               key=lambda f: f[0])
+    best = min((solve(best[1], z, best[3]) for z in np.linspace(best[2] - 1, best[2] + 1, 401)),
+               key=lambda f: f[0])
+    rms, sign, zero, mirror, rot, t = best
+    zero = (float(zero) + 180.0) % 360.0 - 180.0
+    warnings = []
+    if len(samples) < 5:
+        warnings.append("Only 4 points: add 1-2 more so the fit can check itself.")
+    if rms > FIT_WARN_MM:
+        warnings.append(f"Points disagree by {rms:.1f} mm RMS: check homing, the steps you entered, "
+                        "and that steps-per-degree is correct.")
+    return {"R": rot, "t": t, "rms_mm": rms, "mirrored": mirror, "marker_from_tip": None,
+            "warnings": warnings,
+            "joints": {"j2_sign": sign, "j2_zero_deg": zero,
+                       "mean_j1_deg": float(np.degrees(j1).mean()),
+                       "mean_j2_deg": float(np.degrees(j2).mean())}}
+
+
+def joint_angles(calibration, robot_xy):
+    """(j1_deg, j2_deg) as counted from home for a robot point, or None if unreachable.
+
+    Picks the elbow and the turn closest to the poses used during touch calibration.
+    """
+    joints, l1, l2 = calibration["joints"], calibration["L1"], calibration["L2"]
+    x, y = float(robot_xy[0]), float(robot_xy[1])
+    if not is_reachable(x, y, l1, l2):
+        return None
+    cos_b = max(-1.0, min(1.0, (x * x + y * y - l1 * l1 - l2 * l2) / (2 * l1 * l2)))
+
+    def near(angle, target):
+        return angle + 360.0 * round((target - angle) / 360.0)
+
+    options = []
+    for b in (math.acos(cos_b), -math.acos(cos_b)):
+        a = math.atan2(y, x) - math.atan2(l2 * math.sin(b), l1 + l2 * math.cos(b))
+        j1 = near(math.degrees(a), joints["mean_j1_deg"])
+        j2 = near(joints["j2_sign"] * (math.degrees(b) - joints["j2_zero_deg"]), joints["mean_j2_deg"])
+        distance = abs(j1 - joints["mean_j1_deg"]) + abs(j2 - joints["mean_j2_deg"])
+        options.append((distance, j1, j2))
+    return min(options)[1:]
+
+
 # ------------------------------------------------------------ calibration IO
 def build_calibration(fit, samples, robot_marker_id, l1, l2, marker_size_mm=MARKER_SIZE_MM,
                       camera_height_mm=None, marker_height_mm=None, piece_height_mm=None):
@@ -324,7 +404,8 @@ def load_calibration(path=None):
         np.asarray(data["t"], dtype=float).reshape(2)
         if data["version"] != CALIBRATION_VERSION:
             raise ValueError("made by an older version; run 'clear', 'sample' and 'fit' again")
-        np.asarray(data["marker_from_tip"], dtype=float).reshape(2)
+        if data["marker_from_tip"] is not None:
+            np.asarray(data["marker_from_tip"], dtype=float).reshape(2)
         return data
     except (OSError, ValueError, KeyError) as error:
         raise LiveLocatorError(f"Calibration file {path} is unreadable: {error}")
@@ -420,7 +501,7 @@ def measure(image, layout, calibration=None, yolo=None, class_names=(), marker_d
         info["center_px"] = [round(float(v), 1) for v in corners.mean(axis=0)]
         info.pop("reachable")
         result["robot_marker"] = info
-        if calibration:
+        if calibration and calibration["marker_from_tip"] is not None:
             # The marker is displaced from the gripper: undo that using the marker's heading.
             axis = np.asarray(calibration["R"]) @ marker_axis_board(H, corners)
             heading = math.degrees(math.atan2(axis[1], axis[0]))
@@ -429,7 +510,7 @@ def measure(image, layout, calibration=None, yolo=None, class_names=(), marker_d
                 "robot_mm": [round(float(v), 2) for v in tip],
                 "distance_from_base_mm": round(float(np.hypot(*tip)), 2),
             }
-    else:
+    elif not cal.get("joints"):
         result["warnings"].append(f"Robot marker {robot_marker_id} not visible (pieces are still located).")
     if len(plane["markers_used"]) < 3:
         result["warnings"].append("Only 2 board markers visible: positions far from them may be inaccurate.")

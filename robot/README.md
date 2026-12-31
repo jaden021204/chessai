@@ -140,6 +140,34 @@ A standalone helper. It is **not** imported by ChessAI's game loop. It reads the
 **raw** camera view, uses the board's 25.2 mm ARUCO markers (IDs 0-3) as the
 ruler, and turns each YOLO box centre into robot millimetres.
 
+### Touch calibration (no gripper marker; recommended)
+
+Use this if the camera cannot see a gripper marker over a wide range of poses.
+With `watch` running (see below), in a second terminal:
+
+```bash
+U="--url http://127.0.0.1:8090/snapshot.jpg"
+# 1. Put ONE piece on the board; aim the camera so it sees it and 2+ board markers
+python robot/live_position.py $U see
+# 2. WITHOUT moving the piece, jog so the gripper centre is exactly over it
+#    (robot_controller.py: move J1 J2 0; lower Z to check), then record J1 J2
+python robot/live_position.py touch --steps J1 J2
+# 3. Repeat for 6 piece positions spread across the reachable board, then
+python robot/live_position.py fit-touch --camera-height-mm 378 --piece-height-mm 9
+python robot/live_position.py $U measure
+```
+
+`measure` then prints a `move J1 J2 0` line for each piece. Use it instead of
+`xy`, because `robot_controller.py`'s `xy` assumes J2 = 0 steps is a straight arm.
+
+Points are saved in `robot/live_touch.json`, so you can stop and continue later;
+only `clear` deletes them. Home the robot at the start of every session, keep
+the board fixed, and never push the arm by hand (steps are only counted).
+If the fit error is large, check the arm's steps-per-degree: after `home`,
+a move of 800 steps must turn a joint exactly 90 degrees.
+
+### Gripper marker calibration
+
 **Setup.** The camera is on robot link 1. Stick marker ID 10 on a stiff arm
 sticking out from the end effector so the camera can see it. It must not turn or
 bend relative to link 2. It does not need to be visible at home. Whether the
