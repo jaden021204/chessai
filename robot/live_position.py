@@ -23,6 +23,7 @@ Nothing here has been verified on real hardware.
 import argparse
 import json
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -40,6 +41,15 @@ DEFAULT_URL = "http://127.0.0.1:5678/api/vision/original_snapshot"
 SAMPLES_PATH = HERE / "live_samples.json"
 
 
+def open_camera(index):
+    cap = cv2.VideoCapture(index, cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
 def grab_frame(args):
     if args.image:
         frame = cv2.imread(args.image)
@@ -47,11 +57,8 @@ def grab_frame(args):
             raise ll.LiveLocatorError(f"Cannot read image {args.image}")
         return frame
     if args.camera is not None:
-        cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY)
+        cap = open_camera(args.camera)
         try:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             for _ in range(5):  # let exposure settle, drop stale frames
                 ok, frame = cap.read()
             if not ok or frame is None:
@@ -130,6 +137,38 @@ def cmd_fit(args):
         print("  WARNING: no heights given, so height parallax is NOT corrected.")
     for warning in fit["warnings"]:
         print(f"  WARNING: {warning}")
+
+
+def marker_status(markers, robot_marker_id):
+    board = sorted(i for i in markers if i in ll.BOARD_MARKER_IDS)
+    seen = robot_marker_id in markers
+    ready = "OK to sample" if seen and len(board) >= 2 else "NOT ready"
+    return f"gripper marker {robot_marker_id}: {'YES' if seen else 'no '} | board markers {board} | {ready}"
+
+
+def cmd_watch(args):
+    """Print which markers are visible until Ctrl+C. Moves nothing and saves nothing."""
+    cap = open_camera(args.camera) if args.camera is not None else None
+    detector = ll.make_detector()
+    print("Watching; press Ctrl+C to stop.")
+    try:
+        while True:
+            try:
+                if cap is None:
+                    frame = grab_frame(args)
+                else:
+                    ok, frame = cap.read()
+                    if not ok:
+                        raise ll.LiveLocatorError("Camera gave no frame (is ChessAI using it?).")
+                print(marker_status(ll.detect_markers(frame, detector), args.robot_marker_id), flush=True)
+            except ll.LiveLocatorError as error:
+                print(f"ERROR: {error}", flush=True)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("Stopped.")
+    finally:
+        if cap is not None:
+            cap.release()
 
 
 def annotate(frame, result):
@@ -212,6 +251,9 @@ def build_parser():
     f.add_argument("--piece-height-mm", type=float, help="top of a piece above the board")
     f.add_argument("--force", action="store_true", help="save even if the poses disagree badly")
     f.set_defaults(func=cmd_fit)
+    w = sub.add_parser("watch", help="keep printing which markers the camera sees")
+    w.add_argument("--interval", type=float, default=0.5, help="seconds between checks")
+    w.set_defaults(func=cmd_watch)
     c = sub.add_parser("clear", help="delete the recorded samples")
     c.set_defaults(func=lambda a: SAMPLES_PATH.unlink(missing_ok=True) or print("Samples cleared."))
     m = sub.add_parser("measure", help="locate the robot marker and all pieces")

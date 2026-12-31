@@ -204,6 +204,15 @@ class CalibrationFileTests(unittest.TestCase):
                 ll.load_calibration(path)
 
 
+class WatchTests(unittest.TestCase):
+    def test_marker_status(self):
+        import sys
+        sys.path.insert(0, str(ll.REPO_ROOT / "robot"))
+        import live_position as lp
+        self.assertIn("OK to sample", lp.marker_status({10: 0, 2: 0, 3: 0}, 10))
+        self.assertIn("NOT ready", lp.marker_status({10: 0, 2: 0}, 10))
+
+
 class EndpointTests(unittest.TestCase):
     def test_no_frame_is_409_and_game_state_untouched(self):
         saved = global_data.original_frame
