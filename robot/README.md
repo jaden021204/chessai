@@ -153,13 +153,23 @@ camera sees it depends on J2 only; J1 changes which part of the board is seen.
 python robot/live_position.py sample --steps 0 500
 ```
 
-To see live whether the markers are visible while jogging the arm, run this in
-another terminal (Ctrl+C stops it). With `--camera 0` (ChessAI stopped), stop it
-before running `sample --camera 0`, because only one program can use the camera.
+To watch the camera live while jogging the arm, run this in another terminal
+(Ctrl+C stops it):
 
 ```bash
-python robot/live_position.py watch
+python robot/live_position.py --camera 0 watch     # omit --camera 0 if ChessAI is running
 ```
+
+Open `http://127.0.0.1:8090` on the Pi, or `http://<pi-ip>:8090` from a phone or
+laptop on the same trusted network (no password). Detected markers are outlined,
+and the status is printed in the terminal too. While `watch` holds the camera,
+record samples from its untouched snapshot instead of opening the camera again:
+
+```bash
+python robot/live_position.py --url http://127.0.0.1:8090/snapshot.jpg sample --steps 0 500
+```
+
+The same `--url` works with `measure`.
 
 Repeat for 5 poses (minimum 3) where the camera sees marker 10 and at least 2
 (better 3+) board markers. Make the J2 values clearly different (20 degrees,

@@ -23,8 +23,10 @@ Nothing here has been verified on real hardware.
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -146,12 +148,95 @@ def marker_status(markers, robot_marker_id):
     return f"gripper marker {robot_marker_id}: {'YES' if seen else 'no '} | board markers {board} | {ready}"
 
 
-def cmd_watch(args):
-    """Print which markers are visible until Ctrl+C. Moves nothing and saves nothing."""
-    cap = open_camera(args.camera) if args.camera is not None else None
-    detector = ll.make_detector()
-    print("Watching; press Ctrl+C to stop.")
+class Feed:
+    """Newest camera frame, shared between the watch loop and the web page."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.raw = None   # untouched JPEG, safe to use for 'sample'
+        self.view = None  # JPEG with markers and status drawn on it
+
+    def update(self, frame, markers, status):
+        view = frame.copy()
+        if markers:
+            cv2.aruco.drawDetectedMarkers(
+                view, [c.reshape(1, 4, 2).astype(np.float32) for c in markers.values()],
+                np.array(list(markers), dtype=np.int32).reshape(-1, 1))
+        for colour, width in (((0, 0, 0), 4), ((0, 255, 255), 1)):
+            cv2.putText(view, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, width, cv2.LINE_AA)
+        raw, view = cv2.imencode(".jpg", frame)[1].tobytes(), cv2.imencode(".jpg", view)[1].tobytes()
+        with self.lock:
+            self.raw, self.view = raw, view
+
+    def clear(self):
+        with self.lock:
+            self.raw = self.view = None
+
+    def get(self, name):
+        with self.lock:
+            return getattr(self, name)
+
+
+def start_feed_server(feed, host, port):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send_body(self, content_type, body):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/":
+                self.send_body("text/html", b'<meta name="viewport" content="width=device-width">'
+                               b'<body style="margin:0;background:#000"><img src="/stream" style="width:100%">')
+            elif path == "/snapshot.jpg":
+                raw = feed.get("raw")
+                if raw is None:
+                    self.send_error(503, "No camera frame yet")
+                else:
+                    self.send_body("image/jpeg", raw)
+            elif path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                try:
+                    while True:
+                        view = feed.get("view")
+                        if view is not None:
+                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + view + b"\r\n")
+                        time.sleep(0.1)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_error(404)
+
     try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError as error:
+        raise ll.LiveLocatorError(f"Cannot use port {port} ({error}). Is another 'watch' running? Try --port.")
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def cmd_watch(args):
+    """Show the live feed and which markers are visible until Ctrl+C. Moves nothing and saves nothing."""
+    feed = Feed()
+    server = start_feed_server(feed, args.host, args.port)
+    port = server.server_address[1]
+    cap = None
+    print(f"Live feed: http://127.0.0.1:{port}  (from another device: http://<pi-ip>:{port})", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+    try:
+        cap = open_camera(args.camera) if args.camera is not None else None
+        detector = ll.make_detector()
+        next_print = 0.0
         while True:
             try:
                 if cap is None:
@@ -160,13 +245,21 @@ def cmd_watch(args):
                     ok, frame = cap.read()
                     if not ok:
                         raise ll.LiveLocatorError("Camera gave no frame (is ChessAI using it?).")
-                print(marker_status(ll.detect_markers(frame, detector), args.robot_marker_id), flush=True)
+                markers = ll.detect_markers(frame, detector)
+                status = marker_status(markers, args.robot_marker_id)
+                feed.update(frame, markers, status)
             except ll.LiveLocatorError as error:
-                print(f"ERROR: {error}", flush=True)
-            time.sleep(args.interval)
+                feed.clear()
+                status = f"ERROR: {error}"
+            if time.monotonic() >= next_print:
+                print(status, flush=True)
+                next_print = time.monotonic() + args.interval
+            time.sleep(0.1)
     except KeyboardInterrupt:
         print("Stopped.")
     finally:
+        server.shutdown()
+        server.server_close()
         if cap is not None:
             cap.release()
 
@@ -251,8 +344,10 @@ def build_parser():
     f.add_argument("--piece-height-mm", type=float, help="top of a piece above the board")
     f.add_argument("--force", action="store_true", help="save even if the poses disagree badly")
     f.set_defaults(func=cmd_fit)
-    w = sub.add_parser("watch", help="keep printing which markers the camera sees")
-    w.add_argument("--interval", type=float, default=0.5, help="seconds between checks")
+    w = sub.add_parser("watch", help="live camera web page plus marker status")
+    w.add_argument("--interval", type=float, default=0.5, help="seconds between printed status lines")
+    w.add_argument("--port", type=int, default=8090, help="web page port for the live feed")
+    w.add_argument("--host", default="0.0.0.0", help="use 127.0.0.1 to allow only the Pi itself")
     w.set_defaults(func=cmd_watch)
     c = sub.add_parser("clear", help="delete the recorded samples")
     c.set_defaults(func=lambda a: SAMPLES_PATH.unlink(missing_ok=True) or print("Samples cleared."))
