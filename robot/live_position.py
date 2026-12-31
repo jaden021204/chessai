@@ -194,7 +194,9 @@ def start_feed_server(feed, host, port):
             path = self.path.split("?")[0]
             if path == "/":
                 self.send_body("text/html", b'<meta name="viewport" content="width=device-width">'
-                               b'<body style="margin:0;background:#000"><img src="/stream" style="width:100%">')
+                               b'<body style="margin:0;background:#000;overflow:hidden">'
+                               b'<img src="/stream" style="display:block;width:100vw;height:100vh;'
+                               b'height:100dvh;object-fit:contain">')
             elif path == "/snapshot.jpg":
                 raw = feed.get("raw")
                 if raw is None:
