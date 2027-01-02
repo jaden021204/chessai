@@ -49,7 +49,7 @@ L1 = 225.0
 L2 = 145.0
 
 # Degrees -> motor steps (1/16 microstepping)
-STEPS_PER_DEG_J1 = 3200.0 / 360.0
+STEPS_PER_DEG_J1 = 10.7  # measured with the camera: 400 steps = 37.35 degrees
 STEPS_PER_DEG_J2 = 3200.0 / 360.0
 
 # Z axis positions (steps)

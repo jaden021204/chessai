@@ -163,8 +163,10 @@ python robot/live_position.py $U measure
 Points are saved in `robot/live_touch.json`, so you can stop and continue later;
 only `clear` deletes them. Home the robot at the start of every session, keep
 the board fixed, and never push the arm by hand (steps are only counted).
-If the fit error is large, check the arm's steps-per-degree: after `home`,
-a move of 800 steps must turn a joint exactly 90 degrees.
+If the fit error is large, check the arm's steps-per-degree with `turn` below.
+J1 is set to the measured 10.7; J2 is still 3200/360 (about 2% below its
+short-move measurement). After changing either value, run `clear` and redo the
+calibration.
 
 ### Check steps per degree with the camera
 
