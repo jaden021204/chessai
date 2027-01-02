@@ -123,6 +123,40 @@ def marker_center_board_mm(H, corners):
     return apply_homography(H, np.asarray(corners).mean(axis=0))[0]
 
 
+# --------------------------------------------------------- turn measurement
+def _edge_angles(corners):
+    c = np.asarray(corners, dtype=np.float64)
+    return [math.atan2(*(c[(k + 1) % 4] - c[k])[::-1]) for k in range(4)]
+
+
+def mean_angle_deg(angles_rad):
+    return math.degrees(math.atan2(np.sin(angles_rad).mean(), np.cos(angles_rad).mean()))
+
+
+def camera_heading_deg(markers, layout):
+    """How far the camera is turned, from any visible static board marker(s)."""
+    differences = []
+    for marker_id in BOARD_MARKER_IDS:
+        if marker_id in markers and marker_id in layout:
+            reference = layout[marker_id] * np.array([1.0, -1.0])  # y down, like pixels
+            differences += [a - b for a, b in zip(_edge_angles(markers[marker_id]), _edge_angles(reference))]
+    if not differences:
+        raise LiveLocatorError("No board marker (0-3) visible.")
+    return mean_angle_deg(differences)
+
+
+def marker_heading_deg(markers, marker_id):
+    """Direction of one marker in the image."""
+    if marker_id not in markers:
+        raise LiveLocatorError(f"Marker {marker_id} not visible.")
+    angles = _edge_angles(markers[marker_id])
+    return mean_angle_deg([a - k * math.pi / 2 for k, a in enumerate(angles)])
+
+
+def angle_difference_deg(start, end):
+    return (end - start + 180.0) % 360.0 - 180.0
+
+
 # ------------------------------------------------------------- robot maths
 def forward_kinematics(j1_deg, j2_deg, l1=DEFAULT_L1, l2=DEFAULT_L2):
     """Tip position (mm) for joint angles in degrees. FK(0, 0) = (l1 + l2, 0)."""

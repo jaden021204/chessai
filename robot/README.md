@@ -166,6 +166,20 @@ the board fixed, and never push the arm by hand (steps are only counted).
 If the fit error is large, check the arm's steps-per-degree: after `home`,
 a move of 800 steps must turn a joint exactly 90 degrees.
 
+### Check steps per degree with the camera
+
+Keep `watch` running and the board still. For J1 at least one board marker must
+be visible at both ends (the camera turns with J1). For J2 the gripper marker
+must be visible at both ends. Move only the joint being tested, and finish both
+positions moving in the same direction to avoid gear/belt slack.
+
+```bash
+python robot/live_position.py --url http://127.0.0.1:8090/snapshot.jpg turn j1 --steps 200
+python robot/live_position.py --url http://127.0.0.1:8090/snapshot.jpg turn j2 --steps 100
+```
+
+Repeat each three times; the results should agree closely.
+
 ### Gripper marker calibration
 
 **Setup.** The camera is on robot link 1. Stick marker ID 10 on a stiff arm

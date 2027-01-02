@@ -196,6 +196,35 @@ def cmd_fit_touch(args):
         print(f"  WARNING: {warning}")
 
 
+def read_heading(args, layout, detector):
+    """Average a few frames. J1 turns the camera; J2 turns only the gripper marker."""
+    headings = []
+    for _ in range(5):
+        markers = ll.detect_markers(grab_frame(args), detector)
+        headings.append(ll.camera_heading_deg(markers, layout) if args.joint == "j1"
+                        else ll.marker_heading_deg(markers, args.robot_marker_id))
+        time.sleep(0.2)
+    return ll.mean_angle_deg(np.radians(headings))
+
+
+def cmd_turn(args):
+    """Measure how many degrees a joint really turned, using the camera."""
+    if args.steps == 0:
+        raise ll.LiveLocatorError("--steps must not be 0.")
+    layout = ll.load_reference_layout(args.marker_mm)
+    detector = ll.make_detector()
+    input("Stop the arm at the START position, then press Enter...")
+    start = read_heading(args, layout, detector)
+    input(f"Move ONLY {args.joint.upper()} by {args.steps} steps, wait until it stops, then press Enter...")
+    turned = abs(ll.angle_difference_deg(start, read_heading(args, layout, detector)))
+    print(f"{args.joint.upper()} turned {turned:.2f} degrees for {abs(args.steps)} steps.")
+    if turned < 1.0:
+        print("Too small to measure. Use a bigger move.")
+        return
+    print(f"  = {abs(args.steps) / turned:.2f} steps per degree (code currently uses "
+          f"{rc.STEPS_PER_DEG_J1 if args.joint == 'j1' else rc.STEPS_PER_DEG_J2:.2f})")
+
+
 def marker_status(markers, robot_marker_id):
     board = sorted(i for i in markers if i in ll.BOARD_MARKER_IDS)
     seen = robot_marker_id in markers
@@ -428,6 +457,10 @@ def build_parser():
     ft.add_argument("--piece-height-mm", type=float)
     ft.add_argument("--force", action="store_true")
     ft.set_defaults(func=cmd_fit_touch)
+    turn = sub.add_parser("turn", help="measure a joint's real rotation with the camera")
+    turn.add_argument("joint", choices=("j1", "j2"))
+    turn.add_argument("--steps", type=int, required=True, help="how many steps you will move it")
+    turn.set_defaults(func=cmd_turn)
     c = sub.add_parser("clear", help="delete the recorded samples")
     c.set_defaults(func=cmd_clear)
     m = sub.add_parser("measure", help="locate the robot marker and all pieces")

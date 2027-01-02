@@ -238,6 +238,27 @@ class TouchCalibrationTests(unittest.TestCase):
             ll.fit_touch_calibration(touch_samples()[:1] * 5)
 
 
+class TurnTests(unittest.TestCase):
+    def test_camera_rotation_is_measured_from_one_or_more_board_markers(self):
+        layout = ll.reference_layout_mm(REF)
+        frame = scene((600, 500))
+        turn = cv2.getRotationMatrix2D((640, 360), 7.0, 1.0)
+        turned = cv2.warpAffine(frame, turn, (1280, 720), borderValue=(255, 255, 255))
+        before, after = ll.detect_markers(frame), ll.detect_markers(turned)
+        for read in (lambda m: ll.camera_heading_deg(m, layout),
+                     lambda m: ll.marker_heading_deg(m, ll.DEFAULT_ROBOT_MARKER_ID)):
+            self.assertAlmostEqual(abs(ll.angle_difference_deg(read(before), read(after))), 7.0, delta=0.4)
+        first = min(i for i in after if i in ll.BOARD_MARKER_IDS)
+        one = {first: after[first]}
+        self.assertAlmostEqual(abs(ll.angle_difference_deg(
+            ll.camera_heading_deg(before, layout), ll.camera_heading_deg(one, layout))), 7.0, delta=1.0)
+        with self.assertRaises(ll.LiveLocatorError):
+            ll.camera_heading_deg({}, layout)
+
+    def test_difference_wraps(self):
+        self.assertAlmostEqual(ll.angle_difference_deg(175, -175), 10)
+
+
 class WatchTests(unittest.TestCase):
     def test_marker_status(self):
         import sys
